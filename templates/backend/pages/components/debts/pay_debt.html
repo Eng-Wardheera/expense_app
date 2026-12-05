@@ -332,10 +332,9 @@
                             <div>
                                 <strong>Savings-funded debt</strong>
                                 <div class="mt-1">
-                                    Lacagtii markii hore Savings laga jaray waa isha lacagta,
-                                    mana aha lacag daynta laga bixiyey. Lacag-bixintan cusub
-                                    waxay cusboonaysiinaysaa daynta oo keliya; Savings mar labaad
-                                    lagama jarayo.
+                                    Marka aad bixiso dayntan, lacagta waxaa laga jarayaa Account-ka
+                                    aad doorato, kadibna waxaa lagu celinayaa Savings-kii dayntan
+                                    maalgeliyey. Labada isbeddel waxay ku dhacayaan hal transaction.
                                 </div>
                             </div>
                         </div>
@@ -348,6 +347,57 @@
                         {# Haddii Flask-WTF CSRFProtect la isticmaalo, ku dar:
                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                            Kaliya haddii csrf_token() uu app-kaaga ka shaqeeyo. #}
+
+                        {% if debt.debt_type|default('')|lower == 'payable' %}
+                        <!-- DYNAMIC PAYMENT ACCOUNT -->
+                        <div class="mb-4" id="paymentAccountSection">
+                            <label for="payment_account_id" class="form-label fw-bold">
+                                Payment Account <span class="text-danger">*</span>
+                            </label>
+                            <select name="payment_account_id"
+                                    id="payment_account_id"
+                                    class="form-select form-select-lg"
+                                    required>
+                                <option value="">Choose account to pay from...</option>
+                                {% for account in accounts|default([]) %}
+                                    <option value="{{ account.id }}"
+                                            data-balance="{{ account.balance }}"
+                                            data-currency="{{ account.currency }}"
+                                            data-name="{{ account.name|e }}"
+                                            {% if not account.usable %}disabled{% endif %}>
+                                        {{ account.name }} — {{ account.type|title }}
+                                        · {{ "%.2f"|format(account.balance|float) }} {{ account.currency }}
+                                        {% if not account.usable %} (Unavailable / Currency mismatch){% endif %}
+                                    </option>
+                                {% endfor %}
+                            </select>
+                            <div class="row g-3 mt-2" id="selectedAccountInfo" hidden>
+                                <div class="col-md-6">
+                                    <div class="p-3 rounded border bg-light">
+                                        <small class="text-muted d-block">Selected Account Balance</small>
+                                        <strong id="selectedAccountBalance">—</strong>
+                                    </div>
+                                </div>
+                                <div class="col-md-6">
+                                    <div class="p-3 rounded border bg-light">
+                                        <small class="text-muted d-block">Balance After Payment</small>
+                                        <strong id="accountBalanceAfter">—</strong>
+                                    </div>
+                                </div>
+                            </div>
+                            {% if not accounts %}
+                                <div class="alert alert-warning mt-2 mb-0">
+                                    Ma jiro Account active ah. Samee Account ka hor intaadan bixin dayntan.
+                                </div>
+                            {% endif %}
+                            <div class="small text-danger mt-2" id="accountError" role="alert" hidden>
+                                Dooro Account sax ah oo leh balance ku filan iyo currency la mid ah daynta.
+                            </div>
+                            <small class="text-muted d-block mt-2">
+                                Lacagta waxaa laga jarayaa Account-kan marka aad xaqiijiso payment-ka.
+                            </small>
+                        </div>
+                        {% endif %}
 
                         <!-- PAYMENT AMOUNT -->
                         <div class="mb-4">
@@ -394,7 +444,7 @@
                                  id="amountError"
                                  role="alert"
                                  hidden>
-                                Geli lacag sax ah oo aan ka badnayn lacagta harsan.
+                                Hubi lacagta, hadhaaga daynta iyo Account-ka aad dooratay.
                             </div>
                         </div>
 
@@ -628,6 +678,12 @@ document.addEventListener("DOMContentLoaded", function () {
     const currentPaid = Number({{ paid|float|tojson }});
     const principal = Number({{ principal|float|tojson }});
     const currency = {{ (debt.currency or 'USD')|tojson }};
+    const accountSelect = document.getElementById("payment_account_id");
+    const accountInfo = document.getElementById("selectedAccountInfo");
+    const accountBalanceText = document.getElementById("selectedAccountBalance");
+    const accountAfterText = document.getElementById("accountBalanceAfter");
+    const accountError = document.getElementById("accountError");
+    const requiresAccount = {{ (debt.debt_type|default('')|lower == 'payable')|tojson }};
 
     function money(value) {
         return Number(value).toFixed(2) + " " + currency;
@@ -638,10 +694,25 @@ document.addEventListener("DOMContentLoaded", function () {
         const payment = Number(rawValue);
         const hasValue = rawValue !== "";
 
+        const selectedOption = accountSelect ? accountSelect.options[accountSelect.selectedIndex] : null;
+        const selectedAccountBalance = selectedOption && selectedOption.value
+            ? Number(selectedOption.dataset.balance) : NaN;
+        const selectedAccountCurrency = selectedOption && selectedOption.value
+            ? String(selectedOption.dataset.currency || "").toUpperCase() : "";
+        const accountValid = !requiresAccount || (
+            !!(selectedOption && selectedOption.value) &&
+            Number.isFinite(selectedAccountBalance) &&
+            selectedAccountBalance >= 0 &&
+            selectedAccountCurrency === String(currency).toUpperCase() &&
+            hasValue && Number.isFinite(payment) && payment > 0 &&
+            payment <= selectedAccountBalance
+        );
+
         const valid = hasValue &&
             Number.isFinite(payment) &&
             payment > 0 &&
-            payment <= currentRemaining;
+            payment <= currentRemaining &&
+            accountValid;
 
         const safePayment = (
             hasValue && Number.isFinite(payment) && payment > 0
@@ -652,6 +723,19 @@ document.addEventListener("DOMContentLoaded", function () {
 
         paymentPreview.textContent = money(safePayment);
         newBalancePreview.textContent = money(newRemaining);
+
+        if (accountSelect) {
+            const option = accountSelect.options[accountSelect.selectedIndex];
+            const hasAccount = !!(option && option.value);
+            accountInfo.hidden = !hasAccount;
+            if (hasAccount) {
+                const accountCurrency = String(option.dataset.currency || "");
+                const accountBalance = Number(option.dataset.balance || 0);
+                accountBalanceText.textContent = accountBalance.toFixed(2) + " " + accountCurrency;
+                accountAfterText.textContent = (accountBalance - safePayment).toFixed(2) + " " + accountCurrency;
+            }
+            accountError.hidden = accountValid || !hasValue;
+        }
 
         const progress = principal > 0
             ? Math.min(100, Math.max(0, (newPaid / principal) * 100))
@@ -694,6 +778,9 @@ document.addEventListener("DOMContentLoaded", function () {
     });
 
     amountInput.addEventListener("input", updatePreview);
+    if (accountSelect) {
+        accountSelect.addEventListener("change", updatePreview);
+    }
 
     form.addEventListener("submit", function (event) {
         updatePreview();
@@ -705,6 +792,16 @@ document.addEventListener("DOMContentLoaded", function () {
         }
 
         const payment = Number(amountInput.value);
+
+        if (requiresAccount && (!accountSelect || !accountSelect.value)) {
+            event.preventDefault();
+            if (accountSelect) {
+                accountSelect.setCustomValidity("Door Account-ka lacagta laga bixinayo.");
+                form.reportValidity();
+                accountSelect.setCustomValidity("");
+            }
+            return;
+        }
 
         if (
             !Number.isFinite(payment) ||
