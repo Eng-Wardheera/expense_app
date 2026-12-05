@@ -395,27 +395,56 @@
                     {% if debt.debt_type|default('')|lower in ['payable', 'receivable'] %}
                     <div class="dp-field dp-field-full">
                         <label for="payment_account_id">{% if debt.debt_type|default('')|lower == 'receivable' %}Deposit Account *{% else %}Payment Account *{% endif %}</label>
-                        <select id="payment_account_id" name="payment_account_id" required>
-                            <option value="">Choose Account...</option>
-                            {% set old_payment_amount = payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true)|float %}
-                            {% for account in accounts|default([]) %}
-                                {% set is_original_account = (account.id|string == payment_account_id|string) %}
-                                {% if debt.debt_type|default('')|lower == 'receivable' %}
-                                    {% set available_balance = (account.balance|float - (old_payment_amount|float if is_original_account else 0)) %}
-                                {% else %}
-                                    {% set available_balance = (account.balance|float + (old_payment_amount|float if is_original_account else 0)) %}
-                                {% endif %}
-                                <option value="{{ account.id }}"
-                                        data-balance="{{ '%.2f'|format(available_balance) }}"
-                                        data-currency="{{ account.currency }}"
-                                        {% if is_original_account %}selected{% endif %}
-                                        {% if not account.usable and not is_original_account %}disabled{% endif %}>
-                                    {{ account.name }} — {{ account.type|title }}
-                                    · {{ '%.2f'|format(available_balance) }} {{ account.currency }}
-                                    {% if not account.usable and not is_original_account %} (Unavailable / Currency mismatch){% endif %}
-                                </option>
-                            {% endfor %}
-                        </select>
+                     
+<select
+    id="payment_account_id"
+    name="payment_account_id"
+    required
+    style="
+        width:100%;
+        min-height:46px;
+        padding:11px 14px;
+        border:1px solid #d7deea;
+        border-radius:10px;
+        background:#fff;
+        color:#172033;
+        font-size:14px;
+        font-weight:600;
+        cursor:pointer;
+        outline:none;
+        appearance:auto;
+        box-sizing:border-box;
+    "
+>
+    <option value="">Choose Account...</option>
+
+    {% set old_payment_amount = payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true)|float %}
+
+    {% for account in accounts|default([]) %}
+        {% set is_original_account = (account.id|string == payment_account_id|string) %}
+
+        {% if debt.debt_type|default('')|lower == 'receivable' %}
+            {% set available_balance = (account.balance|float - (old_payment_amount|float if is_original_account else 0)) %}
+        {% else %}
+            {% set available_balance = (account.balance|float + (old_payment_amount|float if is_original_account else 0)) %}
+        {% endif %}
+
+        <option
+            value="{{ account.id }}"
+            data-balance="{{ '%.2f'|format(available_balance) }}"
+            data-currency="{{ account.currency }}"
+            {% if is_original_account %}selected{% endif %}
+            {% if not account.usable and not is_original_account %}disabled{% endif %}
+        >
+            {{ account.name }} — {{ account.type|title }}
+            · {{ '%.2f'|format(available_balance) }} {{ account.currency }}
+            {% if not account.usable and not is_original_account %}
+                (Unavailable / Currency mismatch)
+            {% endif %}
+        </option>
+    {% endfor %}
+</select>
+
                         <small class="dp-help">
                             Haddii Account-ka la beddelo, diiwaangelintii hore waa laga rogaa Account-kii hore,
                             lacagta cusubna waxaa lagu shubayaa ama laga jarayaa Account-ka aad doorato.
