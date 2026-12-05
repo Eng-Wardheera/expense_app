@@ -50,6 +50,7 @@
         cursor: pointer;
         box-sizing: border-box;
         white-space: nowrap;
+        transition: all .2s ease;
     }
 
     .dp-btn-back {
@@ -74,6 +75,7 @@
 
     .dp-btn:hover {
         filter: brightness(.96);
+        transform: translateY(-1px);
     }
 
     .dp-card {
@@ -142,7 +144,7 @@
     .dp-form-grid {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 18px;
+        gap: 20px;
     }
 
     .dp-field {
@@ -155,40 +157,77 @@
 
     .dp-field label {
         display: block;
-        margin-bottom: 7px;
+        margin-bottom: 8px;
+        color: #263449;
         font-size: 13px;
         font-weight: 750;
     }
 
+    /* ALL INPUTS AND SELECT */
     .dp-field input,
-    .dp-field textarea {
+    .dp-field textarea,
+    .dp-field select {
+        display: block;
         width: 100%;
+        min-height: 46px;
         box-sizing: border-box;
-        padding: 12px 13px;
+        padding: 11px 14px;
         border: 1px solid #d7deea;
         border-radius: 10px;
         background: #fff;
         color: #172033;
-        font: inherit;
+        font-family: inherit;
+        font-size: 14px;
+        font-weight: 500;
         outline: none;
+        transition: border-color .2s ease, box-shadow .2s ease;
+    }
+
+    .dp-field input::placeholder,
+    .dp-field textarea::placeholder {
+        color: #94a3b8;
+        font-weight: 400;
     }
 
     .dp-field input:focus,
-    .dp-field textarea:focus {
+    .dp-field textarea:focus,
+    .dp-field select:focus {
         border-color: #2563eb;
-        box-shadow: 0 0 0 3px rgba(37, 99, 235, .1);
+        box-shadow: 0 0 0 3px rgba(37, 99, 235, .10);
+    }
+
+    .dp-field input[readonly] {
+        background: #f7f9fc;
+        color: #64748b;
+        cursor: not-allowed;
+    }
+
+    .dp-field select {
+        cursor: pointer;
+        appearance: auto;
     }
 
     .dp-field textarea {
-        min-height: 85px;
+        min-height: 110px;
         resize: vertical;
+        line-height: 1.6;
+    }
+
+    .dp-help {
+        display: block;
+        margin-top: 9px;
+        color: #64748b;
+        font-size: 11px;
+        line-height: 1.6;
     }
 
     .dp-form-actions {
         display: flex;
         flex-wrap: wrap;
         gap: 9px;
-        margin-top: 20px;
+        margin-top: 22px;
+        padding-top: 18px;
+        border-top: 1px solid #edf0f5;
     }
 
     .dp-count {
@@ -287,12 +326,17 @@
             padding: 16px;
         }
 
+        .dp-card-head {
+            padding: 16px;
+        }
+
         .dp-summary {
             grid-template-columns: 1fr;
         }
 
         .dp-form-grid {
             grid-template-columns: 1fr;
+            gap: 16px;
         }
 
         .dp-field-full {
@@ -304,6 +348,10 @@
         }
 
         .dp-form-actions .dp-btn {
+            width: 100%;
+        }
+
+        .dp-header > .dp-btn {
             width: 100%;
         }
     }
@@ -336,6 +384,7 @@
 
         <div class="dp-card-body">
             <div class="dp-summary">
+
                 <div class="dp-summary-item">
                     <span>Qofka / Debt</span>
                     <strong>{{ debt.person_name or debt.title or 'Debt' }}</strong>
@@ -350,6 +399,7 @@
                     <span>Total Payments Recorded</span>
                     <strong>{{ payments|length }}</strong>
                 </div>
+
             </div>
         </div>
     </section>
@@ -357,6 +407,7 @@
     <!-- EDIT SELECTED PAYMENT -->
     {% if payment %}
     <section class="dp-card">
+
         <div class="dp-card-head">
             <div>
                 <h3>Edit Selected Payment</h3>
@@ -365,6 +416,7 @@
         </div>
 
         <div class="dp-card-body">
+
             <form
                 method="POST"
                 action="{{ url_for(
@@ -373,132 +425,128 @@
                     payment_id=payment._id|string
                 ) }}"
             >
+
                 {% if csrf_token is defined %}
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 {% endif %}
 
-                
-<div class="dp-form-grid">
+                <div class="dp-form-grid">
 
-    <!-- PAYMENT AMOUNT -->
-    <div class="dp-field">
-        <label for="payment_amount">Payment Amount *</label>
-        <input
-            id="payment_amount"
-            name="amount"
-            type="number"
-            min="0.01"
-            step="0.01"
-            value="{{ '%.2f'|format((payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true))|float) }}"
-            inputmode="decimal"
-            autocomplete="off"
-            placeholder="Enter payment amount"
-            required
-        >
-    </div>
+                    <!-- PAYMENT AMOUNT -->
+                    <div class="dp-field">
+                        <label for="payment_amount">Payment Amount *</label>
 
-    {% if debt.debt_type|default('')|lower in ['payable', 'receivable'] %}
-    <div class="dp-field dp-field-full">
-        <label for="payment_account_id">
-            {% if debt.debt_type|default('')|lower == 'receivable' %}
-                Deposit Account *
-            {% else %}
-                Payment Account *
-            {% endif %}
-        </label>
+                        <input
+                            id="payment_amount"
+                            name="amount"
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value="{{ '%.2f'|format((payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true))|float) }}"
+                            inputmode="decimal"
+                            autocomplete="off"
+                            placeholder="Enter payment amount"
+                            required
+                        >
+                    </div>
 
-        <select
-            id="payment_account_id"
-            name="payment_account_id"
-            required
-            style="
-                width:100%;
-                min-height:46px;
-                padding:11px 14px;
-                border:1px solid #d7deea;
-                border-radius:10px;
-                background:#fff;
-                color:#172033;
-                font-size:14px;
-                font-weight:600;
-                cursor:pointer;
-                outline:none;
-                appearance:auto;
-                box-sizing:border-box;
-            "
-        >
-            <option value="">Choose Account...</option>
+                    <!-- PAYMENT ACCOUNT -->
+                    {% if debt.debt_type|default('')|lower in ['payable', 'receivable'] %}
+                    <div class="dp-field dp-field-full">
 
-            {% set old_payment_amount = payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true)|float %}
+                        <label for="payment_account_id">
+                            {% if debt.debt_type|default('')|lower == 'receivable' %}
+                                Deposit Account *
+                            {% else %}
+                                Payment Account *
+                            {% endif %}
+                        </label>
 
-            {% for account in accounts|default([]) %}
-                {% set is_original_account = (account.id|string == payment_account_id|string) %}
+                        {% set old_payment_amount = payment.amount.to_decimal() if payment.amount is not none and payment.amount.to_decimal is defined else payment.amount|default(0, true)|float %}
 
-                {% if debt.debt_type|default('')|lower == 'receivable' %}
-                    {% set available_balance = (account.balance|float - (old_payment_amount|float if is_original_account else 0)) %}
-                {% else %}
-                    {% set available_balance = (account.balance|float + (old_payment_amount|float if is_original_account else 0)) %}
-                {% endif %}
+                        <select
+                            id="payment_account_id"
+                            name="payment_account_id"
+                            required
+                        >
+                            <option value="">Choose Account...</option>
 
-                <option
-                    value="{{ account.id }}"
-                    data-balance="{{ '%.2f'|format(available_balance) }}"
-                    data-currency="{{ account.currency }}"
-                    {% if is_original_account %}selected{% endif %}
-                    {% if not account.usable and not is_original_account %}disabled{% endif %}
-                >
-                    {{ account.name }} — {{ account.type|title }}
-                    · {{ '%.2f'|format(available_balance) }} {{ account.currency }}
-                    {% if not account.usable and not is_original_account %}
-                        (Unavailable / Currency mismatch)
+                            {% for account in accounts|default([]) %}
+
+                                {% set is_original_account = (account.id|string == payment_account_id|string) %}
+
+                                {% if debt.debt_type|default('')|lower == 'receivable' %}
+                                    {% set available_balance = (account.balance|float - (old_payment_amount|float if is_original_account else 0)) %}
+                                {% else %}
+                                    {% set available_balance = (account.balance|float + (old_payment_amount|float if is_original_account else 0)) %}
+                                {% endif %}
+
+                                <option
+                                    value="{{ account.id }}"
+                                    data-balance="{{ '%.2f'|format(available_balance) }}"
+                                    data-currency="{{ account.currency }}"
+                                    {% if is_original_account %}selected{% endif %}
+                                    {% if not account.usable and not is_original_account %}disabled{% endif %}
+                                >
+                                    {{ account.name }} — {{ account.type|title }}
+                                    · {{ '%.2f'|format(available_balance) }} {{ account.currency }}
+                                    {% if not account.usable and not is_original_account %}
+                                        (Unavailable / Currency mismatch)
+                                    {% endif %}
+                                </option>
+
+                            {% endfor %}
+                        </select>
+
+                        <small class="dp-help">
+                            Haddii Account-ka la beddelo, diiwaangelintii hore waa laga rogaa Account-kii hore,
+                            lacagta cusubna waxaa lagu shubayaa ama laga jarayaa Account-ka aad doorato.
+                        </small>
+
+                    </div>
                     {% endif %}
-                </option>
-            {% endfor %}
-        </select>
 
-        <small class="dp-help">
-            Haddii Account-ka la beddelo, diiwaangelintii hore waa laga rogaa Account-kii hore,
-            lacagta cusubna waxaa lagu shubayaa ama laga jarayaa Account-ka aad doorato.
-        </small>
-    </div>
-    {% endif %}
+                    <!-- PAYMENT DATE -->
+                    <div class="dp-field">
 
-    <!-- PAYMENT DATE -->
-    <div class="dp-field">
-        <label for="payment_date_display">Payment Date</label>
+                        <label for="payment_date_display">Payment Date</label>
 
-        <input
-            id="payment_date_display"
-            type="text"
-            value="{% if payment.payment_date %}{{ payment.payment_date.strftime('%d %b %Y') if payment.payment_date.strftime is defined else payment.payment_date }}{% else %}—{% endif %}"
-            readonly
-            aria-label="Payment date (read only)"
-        >
+                        <input
+                            id="payment_date_display"
+                            type="text"
+                            value="{% if payment.payment_date %}{{ payment.payment_date.strftime('%d %b %Y') if payment.payment_date.strftime is defined else payment.payment_date }}{% else %}—{% endif %}"
+                            readonly
+                            aria-label="Payment date (read only)"
+                        >
 
-        <input
-            type="hidden"
-            name="payment_date"
-            value="{{ payment.payment_date.isoformat() if payment.payment_date and payment.payment_date.isoformat is defined else (payment.payment_date or '') }}"
-        >
-    </div>
+                        <input
+                            type="hidden"
+                            name="payment_date"
+                            value="{{ payment.payment_date.isoformat() if payment.payment_date and payment.payment_date.isoformat is defined else (payment.payment_date or '') }}"
+                        >
 
-    <!-- PAYMENT NOTE -->
-    <div class="dp-field dp-field-full">
-        <label for="payment_note">Payment Note</label>
+                    </div>
 
-        <textarea
-            id="payment_note"
-            name="note"
-            rows="3"
-            maxlength="2000"
-            placeholder="Enter payment details or note..."
-        >{{ payment.note or '' }}</textarea>
-    </div>
+                    <!-- PAYMENT NOTE -->
+                    <div class="dp-field dp-field-full">
 
-</div>
+                        <label for="payment_note">Payment Note</label>
 
+                        <textarea
+                            id="payment_note"
+                            name="note"
+                            rows="3"
+                            maxlength="2000"
+                            placeholder="Enter payment details or note..."
+                        >{{ payment.note or '' }}</textarea>
 
+                    </div>
+
+                </div>
+
+                <!-- FORM ACTIONS -->
                 <div class="dp-form-actions">
+
                     <button type="submit" class="dp-btn dp-btn-save">
                         Save Changes
                     </button>
@@ -509,14 +557,18 @@
                     >
                         Cancel
                     </a>
+
                 </div>
+
             </form>
+
         </div>
     </section>
     {% endif %}
 
     <!-- ALL PREVIOUS PAYMENTS -->
     <section class="dp-card">
+
         <div class="dp-card-head">
             <div>
                 <h3>All Previous Payments</h3>
@@ -527,8 +579,11 @@
         </div>
 
         {% if payments %}
+
         <div class="dp-table-wrap">
+
             <table class="dp-table">
+
                 <thead>
                     <tr>
                         <th>#</th>
@@ -541,10 +596,13 @@
                 </thead>
 
                 <tbody>
+
                     {% for item in payments %}
+
                     {% set item_amount = item.amount.to_decimal() if item.amount is not none and item.amount.to_decimal is defined else item.amount|default(0, true)|float %}
 
                     <tr>
+
                         <td>{{ loop.index }}</td>
 
                         <td>
@@ -569,7 +627,9 @@
                         </td>
 
                         <td>
+
                             <div class="dp-actions">
+
                                 <a
                                     class="dp-btn dp-btn-edit"
                                     href="{{ url_for(
@@ -590,6 +650,7 @@
                                     ) }}"
                                     onsubmit="return confirm('Ma hubtaa inaad tirtirayso payment-kan keliya?');"
                                 >
+
                                     {% if csrf_token is defined %}
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                     {% endif %}
@@ -600,20 +661,32 @@
                                     >
                                         Delete
                                     </button>
+
                                 </form>
+
                             </div>
+
                         </td>
+
                     </tr>
+
                     {% endfor %}
+
                 </tbody>
+
             </table>
+
         </div>
+
         {% else %}
+
         <div class="dp-empty">
             <strong>Payment History waa madhan yahay</strong>
             Weli wax payment ah laguma diiwaangelin deyntan.
         </div>
+
         {% endif %}
+
     </section>
 
 </div>
