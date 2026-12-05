@@ -10300,6 +10300,12 @@ def all_users():
 
 
 
+# ============================================================
+# DEBT MANAGEMENT — HELPERS
+# ============================================================
+
+
+
 
 
 def _refresh_savings_metrics(savings_id, user_id):
@@ -13415,7 +13421,7 @@ def _debt_payment_accounts(user_ids, debt_currency):
             "type": row.get("type") or "cash",
             "balance": float(balance),
             "currency": account_currency,
-            "usable": bool(active and account_currency == currency and balance >= 0),
+            "usable": bool(active and account_currency == currency),
         })
     return accounts
 
@@ -13462,7 +13468,7 @@ def pay_debt(debt_id):
         return redirect(details_url)
 
     if request.method == "GET":
-        accounts = _debt_payment_accounts(user_ids, currency) if debt_type == "payable" else []
+        accounts = _debt_payment_accounts(user_ids, currency) if debt_type in ("payable", "receivable") else []
         return render_template(
             "backend/pages/components/debts/pay_debt.html",
             debt=debt,
@@ -13490,9 +13496,9 @@ def pay_debt(debt_id):
 
         requested_account_id = (request.form.get("payment_account_id") or "").strip()
         account_object_id = None
-        if debt_type == "payable":
+        if debt_type in ("payable", "receivable"):
             if not requested_account_id:
-                raise ValueError("Fadlan dooro Account-ka lacagta daynta laga bixinayo.")
+                raise ValueError("Fadlan dooro Account-ka lacagta lagu shubayo ama laga bixinayo.")
             try:
                 account_object_id = ObjectId(requested_account_id)
             except Exception:
@@ -13526,9 +13532,10 @@ def pay_debt(debt_id):
                     raise ValueError("Nooca daynta ayaa isbeddelay. Dib u fur bogga oo isku day.")
 
                 # -------------------------------------------------
-                # PAYABLE: DEBIT THE USER-SELECTED ACCOUNT
+                # PAYABLE: debit the selected Account; RECEIVABLE: credit it.
                 # -------------------------------------------------
-                if debt_type == "payable":
+                if debt_type in ("payable", "receivable"):
+
                     account = mongo.db.accounts.find_one(
                         {"_id": account_object_id, "user_id": {"$in": user_ids}},
                         session=session,
@@ -13552,13 +13559,17 @@ def pay_debt(debt_id):
 
                     old_account_balance_raw = account.get("balance", 0)
                     account_balance = _debt_money(old_account_balance_raw)
-                    if account_balance < payment_amount:
+                    if debt_type == "payable" and account_balance < payment_amount:
                         raise ValueError(
                             f"Balance-ka Account-ka kuma filna. "
                             f"Waxaa ku jira {account_balance:.2f} {account_currency}."
                         )
 
-                    new_account_balance = (account_balance - payment_amount).quantize(Decimal("0.01"))
+                    new_account_balance = (
+                        account_balance - payment_amount
+                        if debt_type == "payable"
+                        else account_balance + payment_amount
+                    ).quantize(Decimal("0.01"))
                     account_update = mongo.db.accounts.update_one(
                         {
                             "_id": account_object_id,
@@ -13584,12 +13595,14 @@ def pay_debt(debt_id):
                             "_id": ObjectId(),
                             "user_id": user_id,
                             "account_id": account_object_id,
-                            "transaction_type": "expense",
-                            "category": "Debt Payment",
-                            "item": latest_debt.get("title") or "Debt Payment",
+                            "transaction_type": "expense" if debt_type == "payable" else "income",
+                            "category": "Debt Payment" if debt_type == "payable" else "Debt Received",
+                            "item": latest_debt.get("title") or ("Debt Payment" if debt_type == "payable" else "Debt Received"),
                             "amount": float(payment_amount),
                             "description": (
                                 f"Debt repayment: {latest_debt.get('title') or 'Untitled Debt'}"
+                                if debt_type == "payable"
+                                else f"Receivable debt collected: {latest_debt.get('title') or 'Untitled Debt'}"
                             ),
                             "note": payment_note,
                             "reference_no": f"DEBT-{payment_id}",
@@ -13727,6 +13740,12 @@ def pay_debt(debt_id):
             flash(
                 f"{payment_amount:.2f} {currency} waxaa laga jaray Account-ka aad dooratay. "
                 f"Hadhaaga daynta waa {remaining_after:.2f} {currency}.",
+                "success",
+            )
+        elif debt_type == "receivable":
+            flash(
+                f"{payment_amount:.2f} {currency} waxaa lagu shubay Account-ka aad dooratay. "
+                f"Waa lacag dayn lagaa maqnaa oo aad heshay. Hadhaaga daynta waa {remaining_after:.2f} {currency}.",
                 "success",
             )
         else:
@@ -13962,7 +13981,7 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
     debt_currency = str(debt.get("currency") or "USD").strip().upper()
     accounts = (
         _debt_payment_accounts(user_ids, debt_currency)
-        if str(debt.get("debt_type") or "").lower() == "payable"
+        if str(debt.get("debt_type") or "").lower() in ("payable", "receivable")
         else []
     )
     payment_transaction = mongo.db.transactions.find_one(
@@ -14052,7 +14071,7 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
                             session=session,
                         )
 
-                    if debt_type == "payable":
+                    if debt_type in ("payable", "receivable"):
                         old_account_id = (
                             latest_payment.get("account_id")
                             or (linked_transaction or {}).get("account_id")
@@ -14097,14 +14116,15 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
                             if str(account_doc.get("currency") or "USD").upper() != currency:
                                 raise ValueError("Currency-ga Account-ka lama mid aha currency-ga daynta.")
 
-                        # If the user changes Account, refund the full old payment to
-                        # the original Account and debit the new Account by the new amount.
+                        # Reverse the old posting and apply the new posting.
+                        # Payable is an expense (debit); receivable is income (credit).
+                        direction = Decimal("-1.00") if debt_type == "payable" else Decimal("1.00")
                         if old_account_id == new_account_id:
                             old_raw = old_account.get("balance", 0)
                             old_balance = _payment_decimal(old_raw)
-                            adjusted_balance = (old_balance + old_amount - new_amount).quantize(Decimal("0.01"))
+                            adjusted_balance = (old_balance - direction * old_amount + direction * new_amount).quantize(Decimal("0.01"))
                             if adjusted_balance < 0:
-                                raise ValueError("Account balance-ku kuma filna kororka payment-ka.")
+                                raise ValueError("Account balance-ku kuma filna sixitaanka payment-kan.")
                             account_result = mongo.db.accounts.update_one(
                                 {"_id": old_account_id, "user_id": {"$in": user_ids}, "balance": old_raw},
                                 {"$set": {"balance": float(adjusted_balance), "updated_at": now}},
@@ -14115,7 +14135,9 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
                         else:
                             old_raw = old_account.get("balance", 0)
                             old_balance = _payment_decimal(old_raw)
-                            refund_balance = (old_balance + old_amount).quantize(Decimal("0.01"))
+                            refund_balance = (old_balance - direction * old_amount).quantize(Decimal("0.01"))
+                            if refund_balance < 0:
+                                raise ValueError("Account-kii hore balance-kiisu kuma filna in payment-ka dib looga saaro.")
                             old_result = mongo.db.accounts.update_one(
                                 {"_id": old_account_id, "user_id": {"$in": user_ids}, "balance": old_raw},
                                 {"$set": {"balance": float(refund_balance), "updated_at": now}},
@@ -14126,11 +14148,11 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
 
                             new_raw = new_account.get("balance", 0)
                             new_balance = _payment_decimal(new_raw)
-                            if new_balance < new_amount:
+                            if debt_type == "payable" and new_balance < new_amount:
                                 raise ValueError(
                                     f"Account-ka cusub kuma filna. Balance: {new_balance:.2f} {currency}."
                                 )
-                            debit_balance = (new_balance - new_amount).quantize(Decimal("0.01"))
+                            debit_balance = (new_balance + direction * new_amount).quantize(Decimal("0.01"))
                             new_result = mongo.db.accounts.update_one(
                                 {"_id": new_account_id, "user_id": {"$in": user_ids}, "balance": new_raw},
                                 {"$set": {"balance": float(debit_balance), "updated_at": now}},
@@ -14142,11 +14164,15 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
                         # Keep the transaction ledger aligned with the edited payment.
                         transaction_fields = {
                             "account_id": new_account_id,
-                            "transaction_type": "expense",
-                            "category": "Debt Payment",
-                            "item": latest_debt.get("title") or "Debt Payment",
+                            "transaction_type": "expense" if debt_type == "payable" else "income",
+                            "category": "Debt Payment" if debt_type == "payable" else "Debt Received",
+                            "item": latest_debt.get("title") or ("Debt Payment" if debt_type == "payable" else "Debt Received"),
                             "amount": float(new_amount),
-                            "description": f"Debt repayment: {latest_debt.get('title') or 'Untitled Debt'}",
+                            "description": (
+                                f"Debt repayment: {latest_debt.get('title') or 'Untitled Debt'}"
+                                if debt_type == "payable"
+                                else f"Receivable debt collected: {latest_debt.get('title') or 'Untitled Debt'}"
+                            ),
                             "note": new_note,
                             "debt_id": latest_debt["_id"],
                             "debt_payment_id": latest_payment["_id"],
@@ -14335,8 +14361,10 @@ def _void_debt_payment_atomic(debt, payment_id, user_id):
                     session=session,
                 )
 
-            # Refund the Account that was originally charged for this payment.
-            if debt_type == "payable":
+            # Reverse the original Account posting: refund payable expenses,
+            # remove receivable income that had been credited to the Account.
+            if debt_type in ("payable", "receivable"):
+
                 account_id = (
                     payment.get("account_id")
                     or (linked_transaction or {}).get("account_id")
@@ -14356,7 +14384,11 @@ def _void_debt_payment_atomic(debt, payment_id, user_id):
 
                 old_raw_balance = account.get("balance", 0)
                 old_balance = _payment_decimal(old_raw_balance)
-                refunded_balance = (old_balance + amount).quantize(Decimal("0.01"))
+                refunded_balance = (
+                    old_balance + amount if debt_type == "payable" else old_balance - amount
+                ).quantize(Decimal("0.01"))
+                if refunded_balance < 0:
+                    raise ValueError("Account balance-ku kuma filna in lacagtii receivable dib looga saaro.")
                 account_result = mongo.db.accounts.update_one(
                     {
                         "_id": account_oid,
@@ -14546,7 +14578,6 @@ def delete_debt_payment(debt_id, payment_id):
         )
         flash("Payment-ka lama tirtiri karin. Wax isbeddel ah lama kaydin; hubi server logs-ka.", "danger")
     return redirect(url_for("main.edit_latest_debt_payment", debt_id=str(debt_id)))
-
 
 
 
