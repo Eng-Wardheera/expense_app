@@ -10293,6 +10293,7 @@ def all_users():
 # these routes; their module paths are project-specific.
 
 
+
 # ============================================================
 # DEBT MANAGEMENT — HELPERS
 # ============================================================
@@ -13316,7 +13317,7 @@ def delete_debt(debt_id):
 # PARTIAL / FULL PAYMENT
 # ============================================================
 
-# ahmey
+# ahmeey
 
 # Debt payment routes — updated account-aware implementation
 from datetime import datetime, timezone
@@ -13716,11 +13717,11 @@ def pay_debt(debt_id):
                     session=session,
                 )
 
-                _sync_debt_yearly_rates(user_id, now=now, session=session)
                 if debt_source == "savings":
                     _sync_active_yearly_rates_for_savings(
                         user_id, now=now, session=session
                     )
+                _sync_debt_yearly_rates(user_id, now=now, session=session)
 
         if debt_type == "payable":
             flash(
@@ -13932,730 +13933,593 @@ def edit_latest_debt_payment(debt_id, payment_id=None):
     user_ids = _debt_user_ids(user_oid)
     debt = _payment_owned_debt(debt_id)
 
-    if str(
-        debt.get("status") or ""
-    ).strip().lower() in (
-        "void",
-        "deleted",
-        "cancelled",
+    if str(debt.get("status") or "").strip().lower() in (
+        "void", "deleted", "cancelled"
     ):
-        flash(
-            "Dayntan waa la tirtiray ama la joojiyey; "
-            "lacag-bixinteeda lama beddeli karo.",
-            "warning",
-        )
-        return redirect(
-            url_for(
-                "main.debt_details",
-                debt_id=str(debt["_id"]),
-            )
-        )
+        flash("Dayntan waa la tirtiray ama la joojiyey; lacag-bixinteeda lama beddeli karo.", "warning")
+        return redirect(url_for("main.debt_details", debt_id=str(debt["_id"])))
 
-    # Find the selected payment when payment_id is supplied.
-    # The legacy URL still edits the latest active payment.
     payment_query = {
         "user_id": {"$in": user_ids},
         "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
         "voided": {"$ne": True},
     }
-
     if payment_id:
         try:
             payment_query["_id"] = _debt_object_id(payment_id)
         except (ValueError, TypeError, InvalidOperation):
             flash("Payment ID-ga sax ma aha.", "warning")
-            return redirect(
-                url_for("main.debt_details", debt_id=str(debt["_id"]))
-            )
+            return redirect(url_for("main.debt_details", debt_id=str(debt["_id"])))
 
     latest_payment = mongo.db.debt_payments.find_one(
         payment_query,
-        sort=[
-            ("payment_date", -1),
-            ("created_at", -1),
-            ("_id", -1),
-        ],
+        sort=[("payment_date", -1), ("created_at", -1), ("_id", -1)],
     )
-
     if not latest_payment:
-        flash(
-            "Lacag-bixin hore oo la beddeli karo lama helin. "
-            "Lacag-bixinnadii hore ee aan ledger-ka lagu kaydin "
-            "si gaar ah looma tafatiri karo.",
-            "warning",
-        )
-        return redirect(
-            url_for(
-                "main.pay_debt",
-                debt_id=str(debt["_id"]),
-            )
-        )
+        flash("Lacag-bixin firfircoon oo la beddeli karo lama helin.", "warning")
+        return redirect(url_for("main.pay_debt", debt_id=str(debt["_id"])))
+
+    debt_currency = str(debt.get("currency") or "USD").strip().upper()
+    accounts = (
+        _debt_payment_accounts(user_ids, debt_currency)
+        if str(debt.get("debt_type") or "").lower() == "payable"
+        else []
+    )
+    payment_transaction = mongo.db.transactions.find_one(
+        {"debt_payment_id": latest_payment["_id"]}
+    ) or mongo.db.transactions.find_one(
+        {"reference_no": f"DEBT-{latest_payment['_id']}"}
+    )
+    payment_account_id = (
+        latest_payment.get("account_id")
+        or (payment_transaction or {}).get("account_id")
+        or ""
+    )
 
     if request.method == "POST":
         try:
             new_amount = _payment_decimal(
-                request.form.get("payment_amount")
-                or request.form.get("amount")
-            )
+                request.form.get("payment_amount") or request.form.get("amount")
+            ).quantize(Decimal("0.01"))
             new_note = (
                 request.form.get("payment_note")
                 or request.form.get("note")
                 or ""
             ).strip()
-
             if new_amount <= 0:
-                raise ValueError(
-                    "Lacagta la bixinayo waa inay ka weyn tahay eber."
-                )
-
+                raise ValueError("Lacagta la bixinayo waa inay ka weyn tahay eber.")
             if len(new_note) > 1000:
-                raise ValueError(
-                    "Qoraalka lacag-bixintu kama badnaan karo "
-                    "1000 xaraf."
-                )
+                raise ValueError("Qoraalka lacag-bixintu kama badnaan karo 1000 xaraf.")
 
             now = datetime.now(timezone.utc)
-            debt_source = str(
-                debt.get("debt_source") or "regular"
-            ).strip().lower()
+            debt_type = str(debt.get("debt_type") or "").strip().lower()
+            debt_source = str(debt.get("debt_source") or "regular").strip().lower()
+            requested_account_raw = (request.form.get("payment_account_id") or "").strip()
 
-            # -----------------------------------------------------
-            # SAVINGS-FUNDED PAYMENT EDIT
-            # -----------------------------------------------------
-            if debt_source == "savings":
-                with mongo.cx.start_session() as session:
-                    with session.start_transaction():
-                        latest_debt = mongo.db.debts.find_one(
-                            {
-                                "_id": debt["_id"],
-                                "user_id": {
-                                    "$in": user_ids
-                                },
-                            },
+            with mongo.cx.start_session() as session:
+                with session.start_transaction():
+                    latest_debt = mongo.db.debts.find_one(
+                        {"_id": debt["_id"], "user_id": {"$in": user_ids}},
+                        session=session,
+                    )
+                    latest_payment = mongo.db.debt_payments.find_one(
+                        {
+                            "_id": latest_payment["_id"],
+                            "user_id": {"$in": user_ids},
+                            "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
+                            "voided": {"$ne": True},
+                        },
+                        session=session,
+                    )
+                    if not latest_debt or not latest_payment:
+                        raise ValueError("Daynta ama payment-ka waa la beddelay; dib u fur bogga.")
+
+                    principal = _payment_decimal(latest_debt.get("principal_amount", 0))
+                    old_amount = _payment_decimal(latest_payment.get("amount", 0))
+                    other_docs = list(mongo.db.debt_payments.find(
+                        {
+                            "user_id": {"$in": user_ids},
+                            "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
+                            "_id": {"$ne": latest_payment["_id"]},
+                            "voided": {"$ne": True},
+                        },
+                        {"amount": 1},
+                        session=session,
+                    ))
+                    other_total = sum(
+                        (_payment_decimal(x.get("amount", 0)) for x in other_docs),
+                        Decimal("0.00"),
+                    ).quantize(Decimal("0.01"))
+                    if other_total + new_amount > principal:
+                        maximum = max(Decimal("0.00"), principal - other_total)
+                        raise ValueError(f"Lacagta ugu badan ee la gelin karo waa {maximum:.2f}.")
+
+                    total_paid = (other_total + new_amount).quantize(Decimal("0.01"))
+                    remaining = max(Decimal("0.00"), principal - total_paid).quantize(Decimal("0.01"))
+                    new_status = (
+                        "paid" if remaining == 0
+                        else ("partial" if total_paid > 0 else "unpaid")
+                    )
+
+                    # Find the transaction that represents the original Account debit.
+                    linked_transaction = mongo.db.transactions.find_one(
+                        {"debt_payment_id": latest_payment["_id"]},
+                        session=session,
+                    )
+                    if linked_transaction is None:
+                        linked_transaction = mongo.db.transactions.find_one(
+                            {"reference_no": f"DEBT-{latest_payment['_id']}"},
                             session=session,
                         )
 
-                        if not latest_debt:
-                            raise ValueError(
-                                "Daynta lama helin."
-                            )
-
-                        latest_status = str(
-                            latest_debt.get("status") or "unpaid"
-                        ).strip().lower()
-
-                        if latest_status in (
-                            "void",
-                            "deleted",
-                            "cancelled",
-                        ):
-                            raise ValueError(
-                                "Dayntan hadda lacag-bixin "
-                                "lagama beddeli karo."
-                            )
-
-                        latest_payment = mongo.db.debt_payments.find_one(
-                            {
-                                "_id": latest_payment["_id"],
-                                "user_id": {"$in": _debt_user_ids(user_oid)},
-                                "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
-                                "voided": {"$ne": True},
-                            },
-                            session=session,
+                    if debt_type == "payable":
+                        old_account_id = (
+                            latest_payment.get("account_id")
+                            or (linked_transaction or {}).get("account_id")
                         )
-
-                        if not latest_payment:
+                        if not old_account_id:
                             raise ValueError(
-                                "Lacag-bixintii ugu dambaysay "
-                                "lama helin."
+                                "Payment-kii hore Account ID kuma xirna. "
+                                "Lama sixi karo balance-ka si ammaan ah; hubi transaction-kii hore."
                             )
+                        old_account_id = _debt_object_id(old_account_id)
 
-                        principal = _payment_decimal(
-                            latest_debt.get(
-                                "principal_amount",
-                                0,
-                            )
-                        )
-                        old_amount = _payment_decimal(
-                            latest_payment.get("amount", 0)
-                        )
-
-                        other_payments = mongo.db.debt_payments.find(
-                            {
-                                "user_id": {"$in": _debt_user_ids(user_oid)},
-                                "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
-                                "_id": {
-                                    "$ne": latest_payment["_id"]
-                                },
-                                "voided": {"$ne": True},
-                            },
-                            {
-                                "amount": 1,
-                            },
-                            session=session,
-                        )
-
-                        other_total = sum(
-                            (
-                                _payment_decimal(
-                                    item.get("amount", 0)
-                                )
-                                for item in other_payments
-                            ),
-                            Decimal("0.00"),
-                        ).quantize(Decimal("0.01"))
-
-                        if other_total + new_amount > principal:
-                            available = max(
-                                Decimal("0.00"),
-                                principal - other_total,
-                            )
-                            raise ValueError(
-                                "Lacagta ugu badan ee la gelin karo waa "
-                                f"{available:.2f}."
-                            )
-
-                        total_paid = (
-                            other_total + new_amount
-                        ).quantize(Decimal("0.01"))
-
-                        remaining = max(
-                            Decimal("0.00"),
-                            principal - total_paid,
-                        ).quantize(Decimal("0.01"))
-
-                        if remaining == Decimal("0.00"):
-                            new_status = "paid"
-                        elif total_paid > Decimal("0.00"):
-                            new_status = "partial"
+                        if requested_account_raw:
+                            try:
+                                new_account_id = ObjectId(requested_account_raw)
+                            except Exception:
+                                raise ValueError("Payment Account ID-ga cusub sax ma aha.")
                         else:
-                            new_status = "unpaid"
+                            new_account_id = old_account_id
 
-                        saving_id = (
-                            latest_debt.get("saving_id")
-                            or latest_debt.get("savings_id")
+                        old_account = mongo.db.accounts.find_one(
+                            {"_id": old_account_id, "user_id": {"$in": user_ids}},
+                            session=session,
+                        )
+                        new_account = mongo.db.accounts.find_one(
+                            {"_id": new_account_id, "user_id": {"$in": user_ids}},
+                            session=session,
+                        )
+                        if not old_account or not new_account:
+                            raise ValueError("Account-kii hore ama kan cusub lama helin.")
+
+                        new_account_status = new_account.get("status", True)
+                        # Keep an already-linked Account editable even if it was
+                        # later deactivated; only a newly selected Account must be active.
+                        if new_account_id != old_account_id and not (
+                            new_account_status is True
+                            or str(new_account_status).strip().lower() in ("active", "true", "1")
+                        ):
+                            raise ValueError("Account-ka cusub ma aha active.")
+
+                        currency = str(latest_debt.get("currency") or "USD").upper()
+                        for account_doc in (old_account, new_account):
+                            if str(account_doc.get("currency") or "USD").upper() != currency:
+                                raise ValueError("Currency-ga Account-ka lama mid aha currency-ga daynta.")
+
+                        # If the user changes Account, refund the full old payment to
+                        # the original Account and debit the new Account by the new amount.
+                        if old_account_id == new_account_id:
+                            old_raw = old_account.get("balance", 0)
+                            old_balance = _payment_decimal(old_raw)
+                            adjusted_balance = (old_balance + old_amount - new_amount).quantize(Decimal("0.01"))
+                            if adjusted_balance < 0:
+                                raise ValueError("Account balance-ku kuma filna kororka payment-ka.")
+                            account_result = mongo.db.accounts.update_one(
+                                {"_id": old_account_id, "user_id": {"$in": user_ids}, "balance": old_raw},
+                                {"$set": {"balance": float(adjusted_balance), "updated_at": now}},
+                                session=session,
+                            )
+                            if account_result.matched_count != 1:
+                                raise ValueError("Account balance-ka waa isbeddelay; dib u fur bogga.")
+                        else:
+                            old_raw = old_account.get("balance", 0)
+                            old_balance = _payment_decimal(old_raw)
+                            refund_balance = (old_balance + old_amount).quantize(Decimal("0.01"))
+                            old_result = mongo.db.accounts.update_one(
+                                {"_id": old_account_id, "user_id": {"$in": user_ids}, "balance": old_raw},
+                                {"$set": {"balance": float(refund_balance), "updated_at": now}},
+                                session=session,
+                            )
+                            if old_result.matched_count != 1:
+                                raise ValueError("Account-kii hore lama celin karin; dib u fur bogga.")
+
+                            new_raw = new_account.get("balance", 0)
+                            new_balance = _payment_decimal(new_raw)
+                            if new_balance < new_amount:
+                                raise ValueError(
+                                    f"Account-ka cusub kuma filna. Balance: {new_balance:.2f} {currency}."
+                                )
+                            debit_balance = (new_balance - new_amount).quantize(Decimal("0.01"))
+                            new_result = mongo.db.accounts.update_one(
+                                {"_id": new_account_id, "user_id": {"$in": user_ids}, "balance": new_raw},
+                                {"$set": {"balance": float(debit_balance), "updated_at": now}},
+                                session=session,
+                            )
+                            if new_result.matched_count != 1:
+                                raise ValueError("Account-ka cusub balance-kiisa waa isbeddelay.")
+
+                        # Keep the transaction ledger aligned with the edited payment.
+                        transaction_fields = {
+                            "account_id": new_account_id,
+                            "transaction_type": "expense",
+                            "category": "Debt Payment",
+                            "item": latest_debt.get("title") or "Debt Payment",
+                            "amount": float(new_amount),
+                            "description": f"Debt repayment: {latest_debt.get('title') or 'Untitled Debt'}",
+                            "note": new_note,
+                            "debt_id": latest_debt["_id"],
+                            "debt_payment_id": latest_payment["_id"],
+                            "updated_at": now,
+                            "status": True,
+                            "voided": False,
+                        }
+                        if linked_transaction:
+                            tx_result = mongo.db.transactions.update_one(
+                                {"_id": linked_transaction["_id"]},
+                                {"$set": transaction_fields},
+                                session=session,
+                            )
+                            if tx_result.matched_count != 1:
+                                raise ValueError("Transaction-ka Account lama waafajin karin.")
+                        else:
+                            transaction_fields.update({
+                                "_id": ObjectId(),
+                                "user_id": user_oid,
+                                "reference_no": f"DEBT-{latest_payment['_id']}",
+                                "date": latest_payment.get("payment_date") or now,
+                                "created_at": now,
+                            })
+                            mongo.db.transactions.insert_one(transaction_fields, session=session)
+                    else:
+                        new_account_id = latest_payment.get("account_id")
+
+                    # Savings-funded repayments are credited to the linked Savings.
+                    if debt_source == "savings":
+                        savings_id = (
+                            latest_debt.get("savings_id")
+                            or latest_debt.get("saving_id")
                             or latest_debt.get("saving_ref_id")
                         )
-
-                        if not saving_id:
-                            raise ValueError(
-                                "Dayntan Savings ayay ku xiran tahay, "
-                                "laakiin savings_id kuma jiro document-ka."
-                            )
-
-                        try:
-                            saving_id = ObjectId(
-                                str(saving_id)
-                            )
-                        except Exception:
-                            raise ValueError(
-                                "savings_id-ga daynta sax ma aha."
-                            )
-
+                        if not savings_id:
+                            raise ValueError("Dayntan Savings ayay ku xiran tahay, laakiin savings_id lama helin.")
+                        savings_oid = _debt_object_id(savings_id)
                         saving = mongo.db.savings.find_one(
                             {
-                                "_id": saving_id,
-                                "user_id": {
-                                    "$in": user_ids
-                                },
-                                "status": {
-                                    "$nin": [
-                                        "deleted",
-                                        "cancelled",
-                                        "void",
-                                    ]
-                                },
+                                "_id": savings_oid,
+                                "user_id": {"$in": user_ids},
+                                "status": {"$nin": ["deleted", "cancelled", "void"]},
                             },
                             session=session,
                         )
-
                         if not saving:
-                            raise ValueError(
-                                "Saving-ka ku xiran dayntan lama helin."
-                            )
-
-                        # If the payment is increased, more money must
-                        # be returned to Savings. If it is decreased,
-                        # the difference must be taken back from Savings.
-                        payment_delta = (
-                            new_amount - old_amount
-                        ).quantize(Decimal("0.01"))
-
-                        saving_balance = _debt_money(
-                            saving.get("current_balance", 0)
-                        )
-
-                        new_saving_balance = (
-                            saving_balance + payment_delta
-                        ).quantize(Decimal("0.01"))
-
-                        if new_saving_balance < Decimal("0.00"):
-                            raise ValueError(
-                                "Savings balance-ku kuma filna "
-                                "qadarka payment-ka la dhimay."
-                            )
-
-                        if payment_delta != Decimal("0.00"):
-                            updated_saving = mongo.db.savings.find_one_and_update(
-                                {
-                                    "_id": saving_id,
-                                    "user_id": {
-                                        "$in": user_ids
-                                    },
-                                    "current_balance": saving.get(
-                                        "current_balance"
-                                    ),
-                                },
-                                {
-                                    "$inc": {
-                                        "current_balance": float(
-                                            payment_delta
-                                        ),
-                                    },
-                                    "$set": {
-                                        "updated_at": now,
-                                    },
-                                },
-                                return_document=ReturnDocument.AFTER,
-                                session=session,
-                            )
-
-                            if updated_saving is None:
-                                raise ValueError(
-                                    "Savings balance-ka waxaa wax ka beddelay "
-                                    "hawl kale. Dib u fur bogga oo mar kale isku day."
-                                )
-
-                            refreshed = _refresh_savings_fields(
-                                saving=updated_saving,
-                                current_balance=updated_saving.get(
-                                    "current_balance",
-                                    0,
-                                ),
-                                now=now,
-                            )
-
-                            refresh_result = mongo.db.savings.update_one(
-                                {
-                                    "_id": saving_id,
-                                    "user_id": {
-                                        "$in": user_ids
-                                    },
-                                    "current_balance": updated_saving.get(
-                                        "current_balance"
-                                    ),
-                                },
-                                {"$set": refreshed},
-                                session=session,
-                            )
-
-                            if refresh_result.matched_count != 1:
-                                raise RuntimeError(
-                                    "Savings fields lama cusboonaysiin."
-                                )
-
-                        payment_result = mongo.db.debt_payments.update_one(
+                            raise ValueError("Savings account-ka dayntan lama helin.")
+                        old_saving_balance = _debt_money(saving.get("current_balance", 0))
+                        saving_delta = (new_amount - old_amount).quantize(Decimal("0.01"))
+                        new_saving_balance = (old_saving_balance + saving_delta).quantize(Decimal("0.01"))
+                        if new_saving_balance < 0:
+                            raise ValueError("Savings balance-ku kuma filna dhimista payment-kan.")
+                        updated_saving = mongo.db.savings.find_one_and_update(
                             {
-                                "_id": latest_payment["_id"],
-                                "user_id": {"$in": _debt_user_ids(user_oid)},
-                                "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
-                                "voided": {"$ne": True},
-                                "amount": latest_payment.get("amount"),
+                                "_id": savings_oid,
+                                "user_id": {"$in": user_ids},
+                                "current_balance": saving.get("current_balance"),
                             },
-                            {
-                                "$set": {
-                                    "amount": _debt_decimal128(
-                                        new_amount
-                                    ),
-                                    "note": new_note,
-                                    "updated_at": now,
-                                }
-                            },
+                            {"$set": _refresh_saving_metrics_after_debt_payment(saving, new_saving_balance, now)},
+                            return_document=ReturnDocument.AFTER,
                             session=session,
                         )
+                        if updated_saving is None:
+                            raise ValueError("Savings balance-ka waa isbeddelay; dib u fur bogga.")
 
-                        if payment_result.matched_count != 1:
-                            raise ValueError(
-                                "Lacag-bixintan waa la beddelay "
-                                "ama lama helin. Bogga dib u fur."
-                            )
-
-                        old_paid = latest_debt.get("paid_amount")
-                        old_remaining = latest_debt.get(
-                            "remaining_amount"
-                        )
-                        old_status = latest_debt.get("status")
-
-                        conditions = [
-                            {"_id": latest_debt["_id"]},
-                            {"user_id": {"$in": user_ids}},
-                        ]
-
-                        if old_paid is None:
-                            conditions.append({
-                                "$or": [
-                                    {"paid_amount": None},
-                                    {
-                                        "paid_amount": {
-                                            "$exists": False
-                                        }
-                                    },
-                                ]
-                            })
-                        else:
-                            conditions.append({
-                                "paid_amount": old_paid
-                            })
-
-                        if old_remaining is None:
-                            conditions.append({
-                                "$or": [
-                                    {"remaining_amount": None},
-                                    {
-                                        "remaining_amount": {
-                                            "$exists": False
-                                        }
-                                    },
-                                ]
-                            })
-                        else:
-                            conditions.append({
-                                "remaining_amount": old_remaining
-                            })
-
-                        if old_status is None:
-                            conditions.append({
-                                "$or": [
-                                    {"status": None},
-                                    {
-                                        "status": {
-                                            "$exists": False
-                                        }
-                                    },
-                                ]
-                            })
-                        else:
-                            conditions.append({
-                                "status": old_status
-                            })
-
-                        debt_result = mongo.db.debts.update_one(
-                            {"$and": conditions},
-                            {
-                                "$set": {
-                                    "paid_amount": _debt_decimal128(
-                                        total_paid
-                                    ),
-                                    "remaining_amount": _debt_decimal128(
-                                        remaining
-                                    ),
-                                    "status": new_status,
-                                    "last_payment_at": now,
-                                    "updated_at": now,
-                                }
-                            },
-                            session=session,
-                        )
-
-                        if debt_result.matched_count != 1:
-                            raise ValueError(
-                                "Daynta lama cusboonaysiin; "
-                                "dib u fur bogga oo isku day mar kale."
-                            )
-
-                        _sync_active_yearly_rates_for_savings(
-                            user_oid,
-                            now=now,
-                            session=session,
-                        )
-                        _sync_debt_yearly_rates(
-                            user_oid,
-                            now=now,
-                            session=session,
-                        )
-
-                flash(
-                    "Lacag-bixintii Savings-funded debt-ka si guul leh "
-                    "ayaa loo beddelay. Savings balance-ka iyo "
-                    "yearly_rates-na waa la waafajiyey.",
-                    "success",
-                )
-                return redirect(
-                    url_for(
-                        "main.debt_details",
-                        debt_id=str(debt["_id"]),
-                    )
-                )
-
-            # -----------------------------------------------------
-            # REGULAR DEBT PAYMENT EDIT
-            # -----------------------------------------------------
-            principal = _payment_decimal(
-                debt.get("principal_amount", 0)
-            )
-            old_amount = _payment_decimal(
-                latest_payment.get("amount", 0)
-            )
-
-            other_payments = mongo.db.debt_payments.find(
-                {
-                    "user_id": {"$in": _debt_user_ids(user_oid)},
-                    "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-                    "_id": {"$ne": latest_payment["_id"]},
-                    "voided": {"$ne": True},
-                }
-            )
-
-            other_total = sum(
-                (
-                    _payment_decimal(
-                        item.get("amount", 0)
-                    )
-                    for item in other_payments
-                ),
-                Decimal("0.00"),
-            ).quantize(Decimal("0.01"))
-
-            if other_total + new_amount > principal:
-                available = max(
-                    Decimal("0.00"),
-                    principal - other_total,
-                )
-                raise ValueError(
-                    f"Lacagta ugu badan ee la gelin karo waa "
-                    f"{available:.2f}."
-                )
-
-            result = mongo.db.debt_payments.update_one(
-                {
-                    "_id": latest_payment["_id"],
-                    "user_id": {"$in": _debt_user_ids(user_oid)},
-                    "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-                    "voided": {"$ne": True},
-                    "amount": latest_payment["amount"],
-                },
-                {
-                    "$set": {
-                        "amount": Decimal128(
-                            str(new_amount)
-                        ),
+                    payment_update = {
+                        "amount": _debt_decimal128(new_amount),
                         "note": new_note,
+                        "account_id": new_account_id,
                         "updated_at": now,
                     }
-                }
-            )
-
-            if result.modified_count == 0:
-                still_exists = mongo.db.debt_payments.find_one({
-                    "_id": latest_payment["_id"],
-                    "user_id": {"$in": _debt_user_ids(user_oid)},
-                    "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-                    "voided": {"$ne": True},
-                })
-
-                if not still_exists:
-                    flash(
-                        "Lacag-bixintan waa la beddelay ama lama helin. "
-                        "Bogga dib u fur.",
-                        "warning",
+                    payment_result = mongo.db.debt_payments.update_one(
+                        {
+                            "_id": latest_payment["_id"],
+                            "user_id": {"$in": user_ids},
+                            "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
+                            "voided": {"$ne": True},
+                            "amount": latest_payment.get("amount"),
+                        },
+                        {"$set": payment_update},
+                        session=session,
                     )
-                    return redirect(
-                        url_for(
-                            "main.debt_details",
-                            debt_id=str(debt["_id"]),
-                        )
-                    )
+                    if payment_result.matched_count != 1:
+                        raise ValueError("Payment-ka waa la beddelay; dib u fur bogga.")
 
-            debt = _payment_owned_debt(debt_id)
-            _recalculate_debt_from_payments(debt)
-            _sync_debt_yearly_rates(user_oid, now=now)
+                    debt_result = mongo.db.debts.update_one(
+                        {"_id": latest_debt["_id"], "user_id": {"$in": user_ids}},
+                        {"$set": {
+                            "paid_amount": _debt_decimal128(total_paid),
+                            "remaining_amount": _debt_decimal128(remaining),
+                            "status": new_status,
+                            "last_payment_at": now,
+                            "updated_at": now,
+                        }},
+                        session=session,
+                    )
+                    if debt_result.matched_count != 1:
+                        raise ValueError("Daynta lama cusboonaysiin.")
+
+                    if debt_source == "savings":
+                        _sync_active_yearly_rates_for_savings(user_oid, now=now, session=session)
+                    _sync_debt_yearly_rates(user_oid, now=now, session=session)
 
             flash(
-                "Lacag-bixintii ugu dambaysay si guul leh "
-                "ayaa loo beddelay.",
+                "Payment-ka waa la edit-gareeyey. Account balance, Savings balance, Debt iyo Yearly Rates waa la waafajiyey.",
                 "success",
             )
-            return redirect(
-                url_for(
-                    "main.debt_details",
-                    debt_id=str(debt["_id"]),
-                )
-            )
+            return redirect(url_for("main.debt_details", debt_id=str(debt["_id"])))
 
-        except (ValueError, TypeError, ArithmeticError) as exc:
+        except (ValueError, TypeError, ArithmeticError, InvalidOperation) as exc:
             flash(str(exc), "danger")
-
-            latest_payment = mongo.db.debt_payments.find_one({
-                "_id": latest_payment["_id"],
-                "user_id": {"$in": _debt_user_ids(user_oid)},
-                "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-                "voided": {"$ne": True},
-            }) or latest_payment
-
         except Exception:
-            current_app.logger.exception(
-                "Failed to edit latest debt payment: debt_id=%s",
-                debt_id,
-            )
-            flash(
-                "Lacag-bixintii lama beddeli karin sababo farsamo awgood. "
-                "Haddii dayntu Savings-funded tahay, hubi Savings balance "
-                "iyo yearly_rates.",
-                "danger",
-            )
+            current_app.logger.exception("Failed to edit debt payment: debt_id=%s", debt_id)
+            flash("Payment-ka lama beddeli karin. Wax isbeddel ah lama kaydin; hubi server logs-ka.", "danger")
 
-    # Include all active historical payments. IDs may be stored as ObjectId
-    # or string in older records, so query both debt_id representations.
-    payments = list(
-        mongo.db.debt_payments.find({
+        # Refresh the selected payment after a failed POST.
+        latest_payment = mongo.db.debt_payments.find_one({
+            "_id": latest_payment["_id"],
             "user_id": {"$in": user_ids},
             "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
             "voided": {"$ne": True},
-        }).sort([
-            ("payment_date", -1),
-            ("created_at", -1),
-            ("_id", -1),
-        ])
-    )
+        }) or latest_payment
+
+    payments = list(mongo.db.debt_payments.find({
+        "user_id": {"$in": user_ids},
+        "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
+        "voided": {"$ne": True},
+    }).sort([("payment_date", -1), ("created_at", -1), ("_id", -1)]))
 
     return render_template(
         "backend/pages/components/debts/edit_latest_debt_payment.html",
         debt=debt,
         payment=latest_payment,
         payments=payments,
+        accounts=accounts,
+        payment_account_id=str(payment_account_id) if payment_account_id else "",
     )
 
 
-
-
 # ============================================================
-# DELETE / VOID LATEST DEBT PAYMENT
-# Keeps an audit record and reverses Savings-funded repayments.
-# POST only; scoped to the authenticated user's debt/payment.
+# DELETE / VOID DEBT PAYMENTS — ATOMIC ACCOUNT + SAVINGS REVERSAL
 # ============================================================
-@bp.route("/delete-latest-debt-payment/<debt_id>", methods=["POST"])
-@login_required
-def delete_latest_debt_payment(debt_id):
-    user_oid = _payment_user_id()
-    user_ids = _debt_user_ids(user_oid)
+
+def _void_debt_payment_atomic(debt, payment_id, user_id):
+    """Void one payment and reverse every linked financial effect atomically."""
+    user_ids = _debt_user_ids(user_id)
     now = datetime.now(timezone.utc)
+    payment_oid = _debt_object_id(payment_id)
 
-    try:
-        debt = _payment_owned_debt(debt_id)
-        status = str(debt.get("status") or "unpaid").strip().lower()
-        if status in ("void", "deleted", "cancelled"):
-            flash("Dayntan waa la tirtiray/joojiyey; lacag-bixinteeda lama tirtiri karo.", "warning")
-            return redirect(url_for("main.debt_details", debt_id=str(debt["_id"])))
-
-        payment = mongo.db.debt_payments.find_one({
-            "user_id": {"$in": user_ids},
-            "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-            "voided": {"$ne": True},
-        }, sort=[("payment_date", -1), ("created_at", -1), ("_id", -1)])
-
-        if not payment:
-            flash("Lacag-bixin firfircoon oo la tirtiri karo lama helin.", "warning")
-            return redirect(url_for("main.debt_details", debt_id=str(debt["_id"])))
-
-        amount = _payment_decimal(payment.get("amount", 0))
-        source = str(payment.get("debt_source") or debt.get("debt_source") or "regular").strip().lower()
-        savings_id = debt.get("savings_id") or debt.get("saving_id") or debt.get("saving_ref_id")
-
-        # Savings-funded payment: reverse its original effect first, atomically.
-        with mongo.cx.start_session() as session:
-            with session.start_transaction():
-                latest_debt = mongo.db.debts.find_one({
-                    "_id": debt["_id"], "user_id": {"$in": user_ids}
-                }, session=session)
-                latest_payment = mongo.db.debt_payments.find_one({
-                    "_id": payment["_id"],
+    with mongo.cx.start_session() as session:
+        with session.start_transaction():
+            latest_debt = mongo.db.debts.find_one(
+                {"_id": debt["_id"], "user_id": {"$in": user_ids}},
+                session=session,
+            )
+            payment = mongo.db.debt_payments.find_one(
+                {
+                    "_id": payment_oid,
                     "user_id": {"$in": user_ids},
                     "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
                     "voided": {"$ne": True},
-                }, session=session)
-                if not latest_debt or not latest_payment:
-                    raise ValueError("Daynta ama lacag-bixintu way isbeddashay; dib u fur bogga.")
+                },
+                session=session,
+            )
+            if not latest_debt or not payment:
+                raise ValueError("Daynta ama payment-ka lama helin, ama hore ayaa loo beddelay.")
 
-                if source == "savings":
-                    if not savings_id:
-                        raise ValueError("Dayntan Savings ayay ku xiran tahay, laakiin savings_id lama helin.")
-                    savings_oid = _debt_object_id(savings_id)
-                    saving = mongo.db.savings.find_one({
+            amount = _payment_decimal(payment.get("amount", payment.get("payment_amount", 0)))
+            if amount <= 0:
+                raise ValueError("Payment amount-ka ma aha mid sax ah.")
+
+            debt_type = str(latest_debt.get("debt_type") or "").strip().lower()
+            debt_source = str(
+                payment.get("debt_source")
+                or latest_debt.get("debt_source")
+                or "regular"
+            ).strip().lower()
+
+            linked_transaction = mongo.db.transactions.find_one(
+                {"debt_payment_id": {"$in": [payment["_id"], str(payment["_id"])]}},
+                session=session,
+            )
+            if linked_transaction is None:
+                linked_transaction = mongo.db.transactions.find_one(
+                    {"reference_no": f"DEBT-{payment['_id']}"},
+                    session=session,
+                )
+
+            # Refund the Account that was originally charged for this payment.
+            if debt_type == "payable":
+                account_id = (
+                    payment.get("account_id")
+                    or (linked_transaction or {}).get("account_id")
+                )
+                if not account_id:
+                    raise ValueError(
+                        "Payment-kan Account ID kuma xirna. "
+                        "Lama tirtiri karo si ammaan ah ilaa transaction-kii hore la helo."
+                    )
+                account_oid = _debt_object_id(account_id)
+                account = mongo.db.accounts.find_one(
+                    {"_id": account_oid, "user_id": {"$in": user_ids}},
+                    session=session,
+                )
+                if not account:
+                    raise ValueError("Account-kii payment-ka laga jaray lama helin; payment-ka lama tirtirin.")
+
+                old_raw_balance = account.get("balance", 0)
+                old_balance = _payment_decimal(old_raw_balance)
+                refunded_balance = (old_balance + amount).quantize(Decimal("0.01"))
+                account_result = mongo.db.accounts.update_one(
+                    {
+                        "_id": account_oid,
+                        "user_id": {"$in": user_ids},
+                        "balance": old_raw_balance,
+                    },
+                    {"$set": {"balance": float(refunded_balance), "updated_at": now}},
+                    session=session,
+                )
+                if account_result.matched_count != 1:
+                    raise ValueError("Account balance-ka waa isbeddelay; dib u fur bogga.")
+
+            # A Savings-funded repayment previously credited Savings.
+            # Voiding it must take that exact amount back from Savings.
+            if debt_source == "savings":
+                savings_id = (
+                    latest_debt.get("savings_id")
+                    or latest_debt.get("saving_id")
+                    or latest_debt.get("saving_ref_id")
+                    or payment.get("savings_id")
+                    or payment.get("saving_id")
+                )
+                if not savings_id:
+                    raise ValueError("Dayntan Savings ayay ku xiran tahay, laakiin savings_id lama helin.")
+                savings_oid = _debt_object_id(savings_id)
+                saving = mongo.db.savings.find_one(
+                    {
                         "_id": savings_oid,
                         "user_id": {"$in": user_ids},
                         "status": {"$nin": ["deleted", "cancelled", "void"]},
-                    }, session=session)
-                    if not saving:
-                        raise ValueError("Savings account-ka dayntan lama helin; lacag-bixinta lama tirtirin.")
-                    balance_before = _debt_money(saving.get("current_balance", 0))
-                    balance_after = (balance_before - amount).quantize(Decimal("0.01"))
-                    if balance_after < 0:
-                        raise ValueError("Balance-ka Savings-ka kuma filna in lacag-bixintii dib loo celiyo; lacag-bixinta lama tirtirin.")
-                    updated_saving = mongo.db.savings.find_one_and_update({
+                    },
+                    session=session,
+                )
+                if not saving:
+                    raise ValueError("Savings account-ka dayntan lama helin; payment-ka lama tirtirin.")
+                saving_balance = _debt_money(saving.get("current_balance", 0))
+                new_saving_balance = (saving_balance - amount).quantize(Decimal("0.01"))
+                if new_saving_balance < 0:
+                    raise ValueError(
+                        "Savings balance-ku kuma filna in payment-kan dib looga jaro. "
+                        "Payment-ka lama tirtirin."
+                    )
+                saving_update = mongo.db.savings.find_one_and_update(
+                    {
                         "_id": savings_oid,
                         "user_id": {"$in": user_ids},
                         "current_balance": saving.get("current_balance"),
-                    }, {
-                        "$set": _refresh_saving_metrics_after_debt_payment(saving, balance_after, now)
-                    }, return_document=ReturnDocument.AFTER, session=session)
-                    if updated_saving is None:
-                        raise ValueError("Savings balance-ka ayaa isbeddelay; dib u fur bogga.")
+                    },
+                    {
+                        "$set": _refresh_saving_metrics_after_debt_payment(
+                            saving, new_saving_balance, now
+                        )
+                    },
+                    return_document=ReturnDocument.AFTER,
+                    session=session,
+                )
+                if saving_update is None:
+                    raise ValueError("Savings balance-ka waa isbeddelay; dib u fur bogga.")
 
-                void_result = mongo.db.debt_payments.update_one({
-                    "_id": latest_payment["_id"],
+            void_result = mongo.db.debt_payments.update_one(
+                {
+                    "_id": payment["_id"],
                     "user_id": {"$in": user_ids},
-                    "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
+                    "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
                     "voided": {"$ne": True},
-                    "amount": latest_payment.get("amount"),
-                }, {"$set": {
+                    "amount": payment.get("amount"),
+                },
+                {"$set": {
                     "voided": True,
+                    "deleted": True,
                     "voided_at": now,
+                    "deleted_at": now,
                     "void_reason": "user_deleted_payment",
                     "updated_at": now,
-                }}, session=session)
-                if void_result.modified_count != 1:
-                    raise ValueError("Lacag-bixinta lama tirtirin; dib u fur bogga oo isku day mar kale.")
+                }},
+                session=session,
+            )
+            if void_result.matched_count != 1:
+                raise ValueError("Payment-ka lama tirtirin; dib u fur bogga oo isku day mar kale.")
 
-                # Compute active payment total from ledger within the same transaction.
-                active_payments = list(mongo.db.debt_payments.find({
+            if linked_transaction:
+                tx_void = mongo.db.transactions.update_one(
+                    {"_id": linked_transaction["_id"]},
+                    {"$set": {
+                        "status": False,
+                        "voided": True,
+                        "voided_at": now,
+                        "void_reason": "debt_payment_deleted",
+                        "updated_at": now,
+                    }},
+                    session=session,
+                )
+                if tx_void.matched_count != 1:
+                    raise ValueError("Transaction-ka Account lama joojin karin.")
+
+            active_payments = list(mongo.db.debt_payments.find(
+                {
                     "user_id": {"$in": user_ids},
-                    "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
+                    "debt_id": {"$in": [latest_debt["_id"], str(latest_debt["_id"])]},
                     "voided": {"$ne": True},
-                }, session=session))
-                total_paid = sum((_payment_decimal(x.get("amount", 0)) for x in active_payments), Decimal("0.00")).quantize(Decimal("0.01"))
-                principal = _payment_decimal(latest_debt.get("principal_amount", 0))
-                if total_paid > principal:
-                    raise ValueError("Lacag-bixinnada firfircoon waxay ka badan yihiin wadarta daynta.")
-                remaining = (principal - total_paid).quantize(Decimal("0.01"))
-                new_status = "paid" if remaining == 0 and principal > 0 else ("partial" if total_paid > 0 else "unpaid")
-                debt_update = mongo.db.debts.update_one({
-                    "_id": debt["_id"],
-                    "user_id": {"$in": user_ids},
-                    "paid_amount": latest_debt.get("paid_amount"),
-                    "remaining_amount": latest_debt.get("remaining_amount"),
-                    "status": latest_debt.get("status"),
-                }, {"$set": {
+                },
+                session=session,
+            ))
+            total_paid = sum(
+                (_payment_decimal(item.get("amount", 0)) for item in active_payments),
+                Decimal("0.00"),
+            ).quantize(Decimal("0.01"))
+            principal = _payment_decimal(latest_debt.get("principal_amount", 0))
+            if total_paid > principal:
+                raise ValueError("Lacag-bixinnada firfircoon waxay ka badan yihiin wadarta daynta.")
+
+            remaining = max(Decimal("0.00"), principal - total_paid).quantize(Decimal("0.01"))
+            new_status = (
+                "paid" if remaining == 0 and principal > 0
+                else ("partial" if total_paid > 0 else "unpaid")
+            )
+            debt_update = mongo.db.debts.update_one(
+                {"_id": latest_debt["_id"], "user_id": {"$in": user_ids}},
+                {"$set": {
                     "paid_amount": _debt_decimal128(total_paid),
                     "remaining_amount": _debt_decimal128(remaining),
                     "status": new_status,
                     "updated_at": now,
-                }}, session=session)
-                if debt_update.modified_count != 1:
-                    raise ValueError("Lacag-bixinta waa la tirtiray balse daynta lama waafajin; hubi logs-ka server-ka.")
+                }},
+                session=session,
+            )
+            if debt_update.matched_count != 1:
+                raise ValueError("Debt balance-ka lama waafajin karin.")
 
-                _sync_debt_yearly_rates(user_oid, now=now, session=session)
-                if source == "savings":
-                    _sync_active_yearly_rates_for_savings(user_oid, now=now, session=session)
+            if debt_source == "savings":
+                _sync_active_yearly_rates_for_savings(user_id, now=now, session=session)
+            _sync_debt_yearly_rates(user_id, now=now, session=session)
 
-        flash(f"Lacag-bixintii {amount:.2f} USD waa la tirtiray (void). Xogta taariikhda waa la hayey; daynta iyo yearly_rates waa la cusboonaysiiyey.", "success")
+    return amount
+
+
+@bp.route("/delete-latest-debt-payment/<debt_id>", methods=["POST"])
+@login_required
+def delete_latest_debt_payment(debt_id):
+    user_id = _payment_user_id()
+    try:
+        debt = _payment_owned_debt(debt_id)
+        payment = mongo.db.debt_payments.find_one(
+            {
+                "user_id": {"$in": _debt_user_ids(user_id)},
+                "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
+                "voided": {"$ne": True},
+            },
+            sort=[("payment_date", -1), ("created_at", -1), ("_id", -1)],
+        )
+        if not payment:
+            raise ValueError("Lacag-bixin firfircoon oo la tirtiri karo lama helin.")
+        amount = _void_debt_payment_atomic(debt, payment["_id"], user_id)
+        flash(
+            f"Payment-ka {amount:.2f} waa la tirtiray. Account, Savings, Debt iyo Yearly Rates waa la waafajiyey.",
+            "success",
+        )
     except (ValueError, TypeError, ArithmeticError, InvalidOperation) as exc:
         flash(str(exc), "danger")
     except Exception:
         current_app.logger.exception("Failed to delete latest debt payment: debt_id=%s", debt_id)
-        flash("Lacag-bixinta lama tirtiri karin. Hubi server logs-ka.", "danger")
-
+        flash("Payment-ka lama tirtiri karin. Wax isbeddel ah lama kaydin; hubi server logs-ka.", "danger")
     return redirect(url_for("main.debt_details", debt_id=str(debt_id)))
-
 
 
 @bp.route(
@@ -14665,201 +14529,23 @@ def delete_latest_debt_payment(debt_id):
 )
 @login_required
 def delete_debt_payment(debt_id, payment_id):
-    from datetime import datetime, timezone
-    from bson import ObjectId
-    from bson.errors import InvalidId
-    from decimal import Decimal, InvalidOperation
-    from flask import flash, redirect, url_for, abort
-
-    # 1. Hubi user-ka iyo daynta uu leeyahay
-    user_oid = _payment_user_id()
-    user_ids = _debt_user_ids(user_oid)
-
-    debt = _payment_owned_debt(debt_id)
-    if not debt:
-        abort(404)
-
+    user_id = _payment_user_id()
     try:
-        payment_oid = ObjectId(payment_id)
-    except (InvalidId, TypeError):
-        abort(404)
-
-    # 2. Soo hel payment-ka user-kan iyo dayntan oo keliya
-    payment = mongo.db.debt_payments.find_one({
-        "_id": payment_oid,
-        "user_id": {"$in": user_ids},
-        "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-        "voided": {"$ne": True},
-    })
-
-    if not payment:
-        flash("Payment-ka lama helin ama hore ayaa loo tirtiray.", "warning")
-        return redirect(url_for("main.edit_latest_debt_payment", debt_id=debt_id))
-
-    def money(value):
-        try:
-            if hasattr(value, "to_decimal"):
-                value = value.to_decimal()
-            return Decimal(str(value or 0))
-        except (InvalidOperation, TypeError, ValueError):
-            return Decimal("0")
-
-    amount = money(
-        payment.get("amount", payment.get("payment_amount", 0))
-    )
-
-    now = datetime.now(timezone.utc)
-
-    # 3. Haddii payment-ku Savings ka baxay, lacagta dib ugu celi
-    savings_id = (
-        payment.get("savings_id")
-        or payment.get("saving_id")
-        or payment.get("savings_account_id")
-    )
-
-    savings_funded = bool(
-        payment.get("from_savings")
-        or payment.get("paid_from_savings")
-        or payment.get("savings_funded")
-        or savings_id
-    )
-
-    if savings_funded and savings_id:
-        try:
-            savings_oid = (
-                savings_id
-                if isinstance(savings_id, ObjectId)
-                else ObjectId(str(savings_id))
-            )
-        except (InvalidId, TypeError):
-            savings_oid = None
-
-        if savings_oid:
-            saving = mongo.db.savings.find_one({
-                "_id": savings_oid,
-                "user_id": {"$in": user_ids},
-            })
-
-            if saving:
-                current_balance = money(saving.get("current_balance", 0))
-                new_balance = current_balance + amount
-
-                mongo.db.savings.update_one(
-                    {
-                        "_id": saving["_id"],
-                        "user_id": {"$in": user_ids},
-                    },
-                    {
-                        "$set": {
-                            "current_balance": float(new_balance),
-                            "updated_at": now,
-                        }
-                    },
-                )
-
-                # Haddii helper-kaagu jiro, dib u xisaabi fields-ka Savings
-                if "_refresh_savings_fields" in globals():
-                    refreshed = mongo.db.savings.find_one({
-                        "_id": saving["_id"],
-                        "user_id": {"$in": user_ids},
-                    })
-                    if refreshed:
-                        _refresh_savings_fields(
-                            refreshed,
-                            float(new_balance),
-                            now=now,
-                        )
-                        mongo.db.savings.update_one(
-                            {
-                                "_id": saving["_id"],
-                                "user_id": {"$in": user_ids},
-                            },
-                            {
-                                "$set": {
-                                    key: value
-                                    for key, value in refreshed.items()
-                                    if key not in ("_id", "user_id")
-                                }
-                            },
-                        )
-
-    # 4. Calaamadee payment-ka inuu tirtirmay
-    # Soft-delete wuxuu ilaaliyaa taariikhda audit-ka.
-    result = mongo.db.debt_payments.update_one(
-        {
-            "_id": payment_oid,
-            "user_id": {"$in": user_ids},
-            "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-            "voided": {"$ne": True},
-        },
-        {
-            "$set": {
-                "voided": True,
-                "deleted": True,
-                "deleted_at": now,
-                "updated_at": now,
-            }
-        },
-    )
-
-    if result.modified_count == 0:
-        flash("Payment-ka lama tirtirin. Fadlan mar kale isku day.", "danger")
-        return redirect(url_for("main.edit_latest_debt_payment", debt_id=debt_id))
-
-    # 5. Dib uga xisaabi wadarta payments-ka firfircoon
-    active_payments = mongo.db.debt_payments.find({
-        "user_id": {"$in": user_ids},
-        "debt_id": {"$in": [debt["_id"], str(debt["_id"])]},
-        "voided": {"$ne": True},
-    })
-
-    total_paid = sum(
-        (
-            money(p.get("amount", p.get("payment_amount", 0)))
-            for p in active_payments
-        ),
-        Decimal("0"),
-    )
-
-    principal = money(debt.get("principal", debt.get("amount", 0)))
-    remaining = max(Decimal("0"), principal - total_paid)
-
-    if remaining <= 0:
-        status = "paid"
-    elif total_paid > 0:
-        status = "partial"
-    else:
-        status = "unpaid"
-
-    mongo.db.debts.update_one(
-        {
-            "_id": debt["_id"],
-            "user_id": {"$in": user_ids},
-        },
-        {
-            "$set": {
-                "paid": float(total_paid),
-                "total_paid": float(total_paid),
-                "remaining": float(remaining),
-                "status": status,
-                "updated_at": now,
-            }
-        },
-    )
-
-    # 6. Isku waafaji yearly_rates haddii helper-kaagu jiro
-    if "sync_yearly_rates_for_user" in globals():
-        try:
-            sync_yearly_rates_for_user(user_oid)
-        except Exception:
-            current_app.logger.exception(
-                "yearly_rates sync failed after debt payment deletion"
-            )
-
-    flash("Payment-ka waa la tirtiray, wadarta dayntana waa la cusboonaysiiyey.", "success")
-    return redirect(url_for("main.edit_latest_debt_payment", debt_id=debt_id))
-
-
+        debt = _payment_owned_debt(debt_id)
+        amount = _void_debt_payment_atomic(debt, payment_id, user_id)
+        flash(
+            f"Payment-ka {amount:.2f} waa la tirtiray. Account, Savings, Debt iyo Yearly Rates waa la waafajiyey.",
+            "success",
+        )
+    except (ValueError, TypeError, ArithmeticError, InvalidOperation) as exc:
+        flash(str(exc), "danger")
+    except Exception:
+        current_app.logger.exception(
+            "Failed to delete selected debt payment: debt_id=%s payment_id=%s",
+            debt_id, payment_id,
+        )
+        flash("Payment-ka lama tirtiri karin. Wax isbeddel ah lama kaydin; hubi server logs-ka.", "danger")
+    return redirect(url_for("main.edit_latest_debt_payment", debt_id=str(debt_id)))
 
 
 
