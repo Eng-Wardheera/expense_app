@@ -10299,7 +10299,6 @@ def all_users():
 # ============================================================
 
 
-
 # ============================================================
 # DEBT MANAGEMENT — HELPERS
 # ============================================================
@@ -12619,57 +12618,173 @@ def delete_debt(debt_id):
     debt_oid = debt["_id"]
 
     def permanently_remove_debt(debt_id):
-        """
-        Physically remove the debt document only after any required
-        Savings refund is confirmed. Payment history is retained as
-        voided audit history, so it cannot affect active calculations.
+        """Reverse live Account effects, then physically purge debt ledgers.
+
+        Payable repayments originally debit an Account, so deletion refunds
+        them. Receivable collections originally credit an Account, so deletion
+        removes those credits. Savings-funded debt keeps the existing net
+        principal refund logic below; payment credits already included in that
+        net calculation are not reversed a second time.
         """
         latest = mongo.db.debts.find_one({
             "_id": debt_id,
             "user_id": {"$in": user_ids},
         })
-
         if not latest:
             return True
 
-        latest_status = str(
-            latest.get("status") or ""
-        ).strip().lower()
-        latest_source = str(
-            latest.get("debt_source") or "regular"
-        ).strip().lower()
+        latest_status = str(latest.get("status") or "").strip().lower()
+        latest_source = str(latest.get("debt_source") or "regular").strip().lower()
+        debt_type = str(latest.get("debt_type") or "payable").strip().lower()
 
         if latest.get("savings_refund_pending") is True:
-            raise RuntimeError(
-                "Cannot permanently delete debt while Savings refund is pending."
-            )
-
+            raise RuntimeError("Cannot permanently delete debt while Savings refund is pending.")
         if latest_source == "savings" and latest.get("savings_refunded") is not True:
-            raise RuntimeError(
-                "Cannot permanently delete Savings-funded debt before refund confirmation."
-            )
-
+            raise RuntimeError("Cannot permanently delete Savings-funded debt before refund confirmation.")
         if latest_status not in ("deleted", "void", "cancelled"):
-            raise RuntimeError(
-                "Debt must be marked deleted before physical removal."
-            )
+            raise RuntimeError("Debt must be marked deleted before physical removal.")
 
-        result = mongo.db.debts.delete_one({
-            "_id": debt_id,
-            "user_id": {"$in": user_ids},
-            "status": {"$in": ["deleted", "void", "cancelled"]},
-            "savings_refund_pending": {"$ne": True},
-        })
+        debt_ids = [debt_id, str(debt_id)]
+        purge_now = datetime.now(timezone.utc)
 
-        # Confirm the document is actually gone.
-        still_exists = mongo.db.debts.find_one({
-            "_id": debt_id,
-            "user_id": {"$in": user_ids},
-        })
-        if still_exists:
-            raise RuntimeError(
-                "MongoDB did not confirm permanent debt deletion."
-            )
+        with mongo.cx.start_session() as session:
+            with session.start_transaction():
+                current = mongo.db.debts.find_one({
+                    "_id": debt_id,
+                    "user_id": {"$in": user_ids},
+                }, session=session)
+                if not current:
+                    return True
+                if current.get("financial_history_purged") is True:
+                    mongo.db.debts.delete_one({
+                        "_id": debt_id,
+                        "user_id": {"$in": user_ids},
+                    }, session=session)
+                    return True
+
+                payments = list(mongo.db.debt_payments.find({
+                    "user_id": {"$in": user_ids},
+                    "debt_id": {"$in": debt_ids},
+                }, session=session))
+                transactions = list(mongo.db.transactions.find({
+                    "user_id": {"$in": user_ids},
+                    "$or": [
+                        {"debt_id": {"$in": debt_ids}},
+                        {"debt_payment_id": {"$in": [p["_id"] for p in payments] + [str(p["_id"]) for p in payments]}},
+                        {"reference_no": {"$in": [f"DEBT-{p['_id']}" for p in payments]}},
+                    ],
+                }, session=session))
+
+                tx_by_payment = {}
+                for tx in transactions:
+                    payment_key = str(tx.get("debt_payment_id") or "")
+                    if payment_key:
+                        tx_by_payment[payment_key] = tx
+
+                reversed_payment_ids = set()
+                # Transactions are the authoritative proof that money is
+                # currently reflected in an Account balance.
+                for tx in transactions:
+                    if tx.get("status", True) is False or tx.get("voided") is True:
+                        continue
+                    account_id = tx.get("account_id")
+                    if not account_id:
+                        raise RuntimeError("A linked debt transaction has no Account ID; cannot safely reconcile balance.")
+                    try:
+                        account_oid = account_id if isinstance(account_id, ObjectId) else ObjectId(str(account_id))
+                    except Exception:
+                        raise RuntimeError("A linked debt transaction contains an invalid Account ID.")
+                    account = mongo.db.accounts.find_one({
+                        "_id": account_oid,
+                        "user_id": {"$in": user_ids},
+                    }, session=session)
+                    if not account:
+                        raise RuntimeError(f"Linked Account {account_id} was not found; debt deletion was stopped.")
+                    amount = _debt_money(tx.get("amount", 0))
+                    balance = _debt_money(account.get("balance", 0))
+                    adjusted = (balance + amount if debt_type == "payable" else balance - amount).quantize(Decimal("0.01"))
+                    account_update = mongo.db.accounts.update_one({
+                        "_id": account_oid,
+                        "user_id": {"$in": user_ids},
+                        "balance": account.get("balance"),
+                    }, {"$set": {"balance": float(adjusted), "updated_at": purge_now}}, session=session)
+                    if account_update.modified_count != 1:
+                        raise RuntimeError("Account balance changed during debt deletion; retry the operation.")
+                    if tx.get("debt_payment_id") is not None:
+                        reversed_payment_ids.add(str(tx.get("debt_payment_id")))
+
+                # Older records may have a payment row but no linked transaction.
+                # Reverse these only when they were never previously deleted.
+                for payment in payments:
+                    payment_id = str(payment.get("_id"))
+                    if payment_id in reversed_payment_ids:
+                        continue
+                    if payment.get("voided") is True and payment.get("void_reason") == "user_deleted_payment":
+                        continue
+                    account_id = payment.get("account_id")
+                    if not account_id:
+                        # Savings-only legacy payments have no separate Account
+                        # ledger; they are covered by the Savings net refund.
+                        continue
+                    try:
+                        account_oid = account_id if isinstance(account_id, ObjectId) else ObjectId(str(account_id))
+                    except Exception:
+                        raise RuntimeError("A debt payment contains an invalid Account ID.")
+                    account = mongo.db.accounts.find_one({
+                        "_id": account_oid,
+                        "user_id": {"$in": user_ids},
+                    }, session=session)
+                    if not account:
+                        raise RuntimeError(f"Payment Account {account_id} was not found; debt deletion was stopped.")
+                    amount = _debt_money(payment.get("amount", 0))
+                    balance = _debt_money(account.get("balance", 0))
+                    adjusted = (balance + amount if debt_type == "payable" else balance - amount).quantize(Decimal("0.01"))
+                    account_update = mongo.db.accounts.update_one({
+                        "_id": account_oid,
+                        "user_id": {"$in": user_ids},
+                        "balance": account.get("balance"),
+                    }, {"$set": {"balance": float(adjusted), "updated_at": purge_now}}, session=session)
+                    if account_update.modified_count != 1:
+                        raise RuntimeError("Account balance changed during debt deletion; retry the operation.")
+
+                # Remove the debt's complete financial trail, not just mark it
+                # void: transaction rows and payment/history rows are deleted.
+                mongo.db.transactions.delete_many({
+                    "user_id": {"$in": user_ids},
+                    "$or": [
+                        {"debt_id": {"$in": debt_ids}},
+                        {"debt_payment_id": {"$in": [p["_id"] for p in payments] + [str(p["_id"]) for p in payments]}},
+                        {"reference_no": {"$in": [f"DEBT-{p['_id']}" for p in payments]}},
+                    ],
+                }, session=session)
+                mongo.db.debt_payments.delete_many({
+                    "user_id": {"$in": user_ids},
+                    "debt_id": {"$in": debt_ids},
+                }, session=session)
+
+                # If an optional debt-specific history collection exists,
+                # purge its rows too without assuming the collection exists.
+                existing_collections = set(mongo.db.list_collection_names(session=session))
+                for collection_name in ("debt_transactions", "debt_history", "debt_payment_history"):
+                    if collection_name in existing_collections:
+                        mongo.db[collection_name].delete_many({
+                            "user_id": {"$in": user_ids},
+                            "debt_id": {"$in": debt_ids},
+                        }, session=session)
+
+                mongo.db.debts.delete_one({
+                    "_id": debt_id,
+                    "user_id": {"$in": user_ids},
+                    "status": {"$in": ["deleted", "void", "cancelled"]},
+                    "savings_refund_pending": {"$ne": True},
+                }, session=session)
+
+                # Refresh annual debt totals after the debt and its payments
+                # have been removed from the same transaction.
+                _sync_debt_yearly_rates(user_oid, now=purge_now, session=session)
+
+        if latest_source == "savings":
+            _sync_active_yearly_rates_for_savings(user_oid, now=datetime.now(timezone.utc))
         return True
 
     status = str(
@@ -14578,6 +14693,7 @@ def delete_debt_payment(debt_id, payment_id):
         )
         flash("Payment-ka lama tirtiri karin. Wax isbeddel ah lama kaydin; hubi server logs-ka.", "danger")
     return redirect(url_for("main.edit_latest_debt_payment", debt_id=str(debt_id)))
+
 
 
 
