@@ -692,6 +692,34 @@ body.debt-modal-open {
         transition: none;
     }
 }
+
+/* PAYMENT HISTORY */
+.debt-payment-list { display:grid; gap:11px; }
+.debt-payment-item {
+    display:flex; align-items:flex-start; justify-content:space-between;
+    gap:14px; padding:14px; border:1px solid #edf0f5;
+    border-radius:10px; background:#fff;
+}
+.debt-payment-main { min-width:0; display:flex; gap:12px; }
+.debt-payment-icon {
+    width:38px; height:38px; flex:0 0 38px; display:flex;
+    align-items:center; justify-content:center; border-radius:10px;
+    color:#168447; background:#e5f7ec;
+}
+.debt-payment-copy { min-width:0; }
+.debt-payment-title { margin:0 0 4px; color:#263248; font-weight:750; font-size:13px; }
+.debt-payment-meta { color:#8992a4; font-size:11px; line-height:1.7; overflow-wrap:anywhere; }
+.debt-payment-amount { color:#168447; font-weight:800; font-size:14px; white-space:nowrap; }
+.debt-payment-note { margin-top:5px; color:#566176; font-size:12px; white-space:pre-line; overflow-wrap:anywhere; }
+.debt-payment-source {
+    display:inline-flex; margin-top:5px; padding:3px 7px; border-radius:20px;
+    color:#193b79; background:#edf2ff; font-size:10px; font-weight:700;
+}
+@media(max-width:575px) {
+    .debt-payment-item { padding:12px; }
+    .debt-payment-amount { font-size:12px; }
+}
+
 </style>
 
 <div class="container-fluid debt-details-page">
@@ -928,6 +956,64 @@ body.debt-modal-open {
                                class="btn btn-primary">
                                 <i data-feather="dollar-sign"></i> Make a Payment
                             </a>
+                        </div>
+                        {% endif %}
+                    </div>
+                </div>
+
+
+                <!-- PAYMENT HISTORY -->
+                <div class="card mb-4">
+                    <div class="card-header d-flex justify-content-between align-items-center flex-wrap" style="gap:8px">
+                        <h6><i data-feather="clock"></i> Payment History</h6>
+                        <span class="badge badge-light">{{ payments|length }} payment(s)</span>
+                    </div>
+                    <div class="card-body">
+                        {% if payments %}
+                        <div class="debt-payment-list">
+                            {% for payment in payments %}
+                            <div class="debt-payment-item">
+                                <div class="debt-payment-main">
+                                    <div class="debt-payment-icon">
+                                        <i data-feather="check"></i>
+                                    </div>
+                                    <div class="debt-payment-copy">
+                                        <p class="debt-payment-title">
+                                            Payment #{{ loop.revindex }}
+                                        </p>
+                                        <div class="debt-payment-meta">
+                                            {{ payment.payment_date.strftime('%d %b %Y, %I:%M %p') if payment.payment_date else (payment.created_at.strftime('%d %b %Y, %I:%M %p') if payment.created_at else 'Date not recorded') }}
+                                        </div>
+                                        {% if payment.account_id %}
+                                        <div class="debt-payment-meta">
+                                            Account reference: {{ payment.account_id|string }}
+                                        </div>
+                                        {% endif %}
+                                        {% if payment.note %}
+                                        <div class="debt-payment-note">{{ payment.note }}</div>
+                                        {% endif %}
+                                        <span class="debt-payment-source">
+                                            {% if (payment.debt_source or debt_source)|lower == 'savings' %}
+                                                Savings-funded debt
+                                            {% elif payment.account_id %}
+                                                Account payment
+                                            {% else %}
+                                                Manual payment
+                                            {% endif %}
+                                        </span>
+                                    </div>
+                                </div>
+                                <div class="debt-payment-amount">
+                                    +{{ "%.2f"|format(payment.amount_display|default(payment.amount, true)|float) }}
+                                    {{ payment.currency or currency }}
+                                </div>
+                            </div>
+                            {% endfor %}
+                        </div>
+                        {% else %}
+                        <div class="debt-empty-state">
+                            <i data-feather="credit-card"></i>
+                            Weli wax lacag-bixin ah laguma diiwaangelin dayntan.
                         </div>
                         {% endif %}
                     </div>
