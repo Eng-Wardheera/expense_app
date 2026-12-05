@@ -13316,6 +13316,15 @@ def delete_debt(debt_id):
 # PARTIAL / FULL PAYMENT
 # ============================================================
 
+# ahmey
+
+# Debt payment routes — updated account-aware implementation
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from bson import ObjectId
+from bson.decimal128 import Decimal128
+
+
 
 def _refresh_saving_metrics_after_debt_payment(saving, new_balance, now):
     """
@@ -13378,6 +13387,38 @@ def _refresh_saving_metrics_after_debt_payment(saving, new_balance, now):
     }
 
 
+def _debt_payment_accounts(user_ids, debt_currency):
+    """
+    Return active accounts owned by this user.
+    Account model fields: name, type, balance, currency, status, user_id.
+    """
+    currency = str(debt_currency or "USD").strip().upper()
+    rows = list(mongo.db.accounts.find({
+        "user_id": {"$in": user_ids},
+    }).sort([("name", 1)]))
+
+    accounts = []
+    for row in rows:
+        status = row.get("status", True)
+        active = status is True or str(status).strip().lower() in ("active", "true", "1")
+        account_currency = str(row.get("currency") or "USD").strip().upper()
+
+        try:
+            balance = _debt_money(row.get("balance", 0))
+        except (ValueError, InvalidOperation):
+            balance = Decimal("0.00")
+
+        accounts.append({
+            "id": str(row["_id"]),
+            "name": row.get("name") or "Unnamed Account",
+            "type": row.get("type") or "cash",
+            "balance": float(balance),
+            "currency": account_currency,
+            "usable": bool(active and account_currency == currency and balance >= 0),
+        })
+    return accounts
+
+
 @bp.route("/pay-debt/<debt_id>", methods=["GET", "POST"])
 @login_required
 def pay_debt(debt_id):
@@ -13386,266 +13427,236 @@ def pay_debt(debt_id):
     debt = _debt_get_owned(debt_id)
 
     parent_debt_id = debt["_id"]
-    details_url = url_for(
-        "main.debt_details",
-        debt_id=str(parent_debt_id)
-    )
+    details_url = url_for("main.debt_details", debt_id=str(parent_debt_id))
 
-    currency = str(
-        debt.get("currency") or "USD"
-    ).strip().upper()
-
-    debt_source = str(
-        debt.get("debt_source") or "regular"
-    ).strip().lower()
-
-    debt_status = str(
-        debt.get("status") or "unpaid"
-    ).strip().lower()
+    currency = str(debt.get("currency") or "USD").strip().upper()
+    debt_source = str(debt.get("debt_source") or "regular").strip().lower()
+    debt_type = str(debt.get("debt_type") or "").strip().lower()
+    debt_status = str(debt.get("status") or "unpaid").strip().lower()
 
     if debt_status in ("paid", "void", "deleted", "cancelled"):
-        flash(
-            "Dayntan lacag dambe lagama diiwaangelin karo.",
-            "warning",
-        )
+        flash("Dayntan lacag dambe lagama diiwaangelin karo.", "warning")
         return redirect(details_url)
 
     try:
-        principal = _debt_money(
-            debt.get("principal_amount", 0)
-        )
-        paid_before = _debt_money(
-            debt.get("paid_amount", 0)
-        )
-        remaining_before = (
-            principal - paid_before
-        ).quantize(Decimal("0.01"))
+        principal = _debt_money(debt.get("principal_amount", 0))
+        paid_before = _debt_money(debt.get("paid_amount", 0))
+        remaining_before = (principal - paid_before).quantize(Decimal("0.01"))
 
         if principal <= 0:
-            raise ValueError(
-                "Wadarta dayntu waa inay ka weyn tahay eber."
-            )
-
+            raise ValueError("Wadarta dayntu waa inay ka weyn tahay eber.")
         if paid_before < 0 or paid_before > principal:
-            raise ValueError(
-                "Xogta lacagta daynta sax ma aha."
-            )
-
+            raise ValueError("Xogta lacagta daynta sax ma aha.")
         if remaining_before <= 0:
-            flash(
-                "Dayntan wax hadhaag ah kuma harin.",
-                "warning",
-            )
+            flash("Dayntan wax hadhaag ah kuma harin.", "warning")
             return redirect(details_url)
 
         stored_remaining = debt.get("remaining_amount")
-
-        if stored_remaining is not None:
-            if _debt_money(stored_remaining) != remaining_before:
-                flash(
-                    "Hadhaaga daynta iyo lacagihii la bixiyey "
-                    "isma waafaqsana.",
-                    "danger",
-                )
-                return redirect(details_url)
+        if stored_remaining is not None and _debt_money(stored_remaining) != remaining_before:
+            flash("Hadhaaga daynta iyo lacagihii la bixiyey isma waafaqsana.", "danger")
+            return redirect(details_url)
 
     except (ValueError, InvalidOperation) as exc:
         flash(str(exc), "danger")
         return redirect(details_url)
 
-    # ---------------------------------------------------------
-    # GET: show payment form
-    # ---------------------------------------------------------
     if request.method == "GET":
+        accounts = _debt_payment_accounts(user_ids, currency) if debt_type == "payable" else []
         return render_template(
             "backend/pages/components/debts/pay_debt.html",
             debt=debt,
             remaining_before=remaining_before,
+            accounts=accounts,
         )
 
     payment_id = ObjectId()
     now = datetime.now(timezone.utc)
 
     try:
-        payment_amount = _debt_money(
-            request.form.get("payment_amount")
-        )
-        payment_note = (
-            request.form.get("note") or ""
-        ).strip()
+        payment_amount = _debt_money(request.form.get("payment_amount"))
+        payment_note = (request.form.get("payment_note") or request.form.get("note") or "").strip()
 
         if payment_amount <= 0:
-            raise ValueError(
-                "Lacagta la bixinayo waa inay ka weyn tahay eber."
-            )
-
+            raise ValueError("Lacagta la bixinayo waa inay ka weyn tahay eber.")
         if payment_amount > remaining_before:
-            raise ValueError(
-                f"Lacagta ugu badan waa "
-                f"{remaining_before:.2f} {currency}."
-            )
+            raise ValueError(f"Lacagta ugu badan waa {remaining_before:.2f} {currency}.")
 
-        paid_after = (
-            paid_before + payment_amount
-        ).quantize(Decimal("0.01"))
+        paid_after = (paid_before + payment_amount).quantize(Decimal("0.01"))
+        remaining_after = max(Decimal("0.00"), principal - paid_after).quantize(Decimal("0.01"))
+        new_status = "paid" if remaining_after == Decimal("0.00") else (
+            "partial" if paid_after > Decimal("0.00") else "unpaid"
+        )
 
-        remaining_after = max(
-            Decimal("0.00"),
-            principal - paid_after,
-        ).quantize(Decimal("0.01"))
+        requested_account_id = (request.form.get("payment_account_id") or "").strip()
+        account_object_id = None
+        if debt_type == "payable":
+            if not requested_account_id:
+                raise ValueError("Fadlan dooro Account-ka lacagta daynta laga bixinayo.")
+            try:
+                account_object_id = ObjectId(requested_account_id)
+            except Exception:
+                raise ValueError("Account ID-ga aad dooratay sax ma aha.")
 
-        if remaining_after == Decimal("0.00"):
-            new_status = "paid"
-        elif paid_after > Decimal("0.00"):
-            new_status = "partial"
-        else:
-            new_status = "unpaid"
-
-        # -----------------------------------------------------
-        # ALL SAVINGS-FUNDED PAYMENT CHANGES ARE TRANSACTIONAL.
-        # The Savings balance, debt, payment history and yearly_rates
-        # must either all succeed or all roll back together.
-        # -----------------------------------------------------
         with mongo.cx.start_session() as session:
             with session.start_transaction():
                 latest_debt = mongo.db.debts.find_one(
-                    {
-                        "_id": parent_debt_id,
-                        "user_id": {"$in": user_ids},
-                    },
+                    {"_id": parent_debt_id, "user_id": {"$in": user_ids}},
                     session=session,
                 )
-
                 if not latest_debt:
+                    raise ValueError("Daynta lama helin.")
+
+                latest_status = str(latest_debt.get("status") or "unpaid").strip().lower()
+                if latest_status in ("paid", "void", "deleted", "cancelled"):
+                    raise ValueError("Dayntan hadda lacag lagama bixin karo.")
+
+                latest_principal = _debt_money(latest_debt.get("principal_amount", 0))
+                latest_paid = _debt_money(latest_debt.get("paid_amount", 0))
+                latest_remaining = (latest_principal - latest_paid).quantize(Decimal("0.01"))
+
+                if latest_principal != principal or latest_paid != paid_before or latest_remaining != remaining_before:
                     raise ValueError(
-                        "Daynta lama helin."
+                        "Daynta waxaa wax ka beddelay hawl kale. Dib u fur bogga oo mar kale isku day."
                     )
 
-                latest_status = str(
-                    latest_debt.get("status") or "unpaid"
-                ).strip().lower()
+                latest_debt_type = str(latest_debt.get("debt_type") or "").strip().lower()
+                latest_debt_source = str(latest_debt.get("debt_source") or "regular").strip().lower()
+                if latest_debt_type != debt_type or latest_debt_source != debt_source:
+                    raise ValueError("Nooca daynta ayaa isbeddelay. Dib u fur bogga oo isku day.")
 
-                if latest_status in (
-                    "paid",
-                    "void",
-                    "deleted",
-                    "cancelled",
-                ):
-                    raise ValueError(
-                        "Dayntan hadda lacag lagama bixin karo."
+                # -------------------------------------------------
+                # PAYABLE: DEBIT THE USER-SELECTED ACCOUNT
+                # -------------------------------------------------
+                if debt_type == "payable":
+                    account = mongo.db.accounts.find_one(
+                        {"_id": account_object_id, "user_id": {"$in": user_ids}},
+                        session=session,
+                    )
+                    if not account:
+                        raise ValueError("Account-ka aad dooratay lama helin ama adiga kuma laha.")
+
+                    account_status = account.get("status", True)
+                    if not (
+                        account_status is True
+                        or str(account_status).strip().lower() in ("active", "true", "1")
+                    ):
+                        raise ValueError("Account-kan ma aha active.")
+
+                    account_currency = str(account.get("currency") or "USD").strip().upper()
+                    if account_currency != currency:
+                        raise ValueError(
+                            f"Currency-ga Account-ka ({account_currency}) lama mid aha "
+                            f"currency-ga daynta ({currency})."
+                        )
+
+                    old_account_balance_raw = account.get("balance", 0)
+                    account_balance = _debt_money(old_account_balance_raw)
+                    if account_balance < payment_amount:
+                        raise ValueError(
+                            f"Balance-ka Account-ka kuma filna. "
+                            f"Waxaa ku jira {account_balance:.2f} {account_currency}."
+                        )
+
+                    new_account_balance = (account_balance - payment_amount).quantize(Decimal("0.01"))
+                    account_update = mongo.db.accounts.update_one(
+                        {
+                            "_id": account_object_id,
+                            "user_id": {"$in": user_ids},
+                            "balance": old_account_balance_raw,
+                        },
+                        {
+                            "$set": {
+                                "balance": float(new_account_balance),
+                                "updated_at": now,
+                            }
+                        },
+                        session=session,
+                    )
+                    if account_update.modified_count != 1:
+                        raise ValueError(
+                            "Account balance-kiisa waa isbeddelay. Dib u fur bogga oo mar kale isku day."
+                        )
+
+                    # Keep the existing Transaction model schema.
+                    mongo.db.transactions.insert_one(
+                        {
+                            "_id": ObjectId(),
+                            "user_id": user_id,
+                            "account_id": account_object_id,
+                            "transaction_type": "expense",
+                            "category": "Debt Payment",
+                            "item": latest_debt.get("title") or "Debt Payment",
+                            "amount": float(payment_amount),
+                            "description": (
+                                f"Debt repayment: {latest_debt.get('title') or 'Untitled Debt'}"
+                            ),
+                            "note": payment_note,
+                            "reference_no": f"DEBT-{payment_id}",
+                            "date": now,
+                            "status": True,
+                            "created_at": now,
+                            "updated_at": now,
+                            "debt_id": parent_debt_id,
+                            "debt_payment_id": payment_id,
+                        },
+                        session=session,
                     )
 
-                latest_principal = _debt_money(
-                    latest_debt.get("principal_amount", 0)
-                )
-                latest_paid = _debt_money(
-                    latest_debt.get("paid_amount", 0)
-                )
-                latest_remaining = (
-                    latest_principal - latest_paid
-                ).quantize(Decimal("0.01"))
-
-                if latest_principal != principal:
-                    raise ValueError(
-                        "Wadarta daynta waxaa wax ka beddelay "
-                        "hawl kale. Dib u fur bogga oo mar kale isku day."
-                    )
-
-                if latest_paid != paid_before:
-                    raise ValueError(
-                        "Lacag-bixinta daynta waxaa wax ka beddelay "
-                        "hawl kale. Dib u fur bogga oo mar kale isku day."
-                    )
-
-                if latest_remaining != remaining_before:
-                    raise ValueError(
-                        "Hadhaaga daynta waxaa wax ka beddelay "
-                        "hawl kale. Dib u fur bogga oo mar kale isku day."
-                    )
-
+                # -------------------------------------------------
+                # SAVINGS-FUNDED DEBT: RESTORE LINKED SAVINGS
+                # Account debit above is the actual source of funds.
+                # -------------------------------------------------
                 saving_id = (
                     latest_debt.get("saving_id")
                     or latest_debt.get("savings_id")
                     or latest_debt.get("saving_ref_id")
                 )
-
                 if saving_id:
                     try:
                         saving_id = ObjectId(str(saving_id))
                     except Exception:
-                        raise ValueError(
-                            "savings_id-ga daynta sax ma aha."
-                        )
+                        raise ValueError("savings_id-ga daynta sax ma aha.")
 
-                # -------------------------------------------------
-                # SAVINGS PAYMENT
-                # -------------------------------------------------
                 if debt_source == "savings":
                     if not saving_id:
                         raise ValueError(
                             "Dayntan waxaa lagu calaamadeeyey savings, "
-                            "laakiin saving_id/savings_id kuma jiro "
-                            "document-ka daynta."
+                            "laakiin saving_id/savings_id kuma jiro document-ka daynta."
                         )
 
                     saving = mongo.db.savings.find_one(
                         {
                             "_id": saving_id,
                             "user_id": {"$in": user_ids},
-                            "status": {
-                                "$nin": [
-                                    "deleted",
-                                    "cancelled",
-                                    "void",
-                                ]
-                            },
+                            "status": {"$nin": ["deleted", "cancelled", "void"]},
                         },
                         session=session,
                     )
-
                     if not saving:
-                        raise ValueError(
-                            "Saving-ka ku xiran dayntan lama helin."
-                        )
+                        raise ValueError("Saving-ka ku xiran dayntan lama helin.")
 
-                    saving_balance = _debt_money(
-                        saving.get("current_balance", 0)
-                    )
-
-                    # The debt was funded by Savings, so every repayment
-                    # returns money to this exact Savings account.
-                    new_saving_balance = (
-                        saving_balance + payment_amount
-                    ).quantize(Decimal("0.01"))
-
-                    saving_update_fields = (
-                        _refresh_saving_metrics_after_debt_payment(
-                            saving,
-                            new_saving_balance,
-                            now,
-                        )
+                    saving_balance = _debt_money(saving.get("current_balance", 0))
+                    new_saving_balance = (saving_balance + payment_amount).quantize(Decimal("0.01"))
+                    saving_fields = _refresh_saving_metrics_after_debt_payment(
+                        saving, new_saving_balance, now
                     )
 
                     saving_result = mongo.db.savings.update_one(
                         {
                             "_id": saving_id,
                             "user_id": {"$in": user_ids},
-                            "current_balance": saving.get(
-                                "current_balance"
-                            ),
+                            "current_balance": saving.get("current_balance"),
                         },
-                        {"$set": saving_update_fields},
+                        {"$set": saving_fields},
                         session=session,
                     )
-
                     if saving_result.modified_count != 1:
                         raise ValueError(
-                            "Saving-ka waa la beddelay ama balance-kiisu "
-                            "waa isbeddelay. Dib u fur bogga oo mar kale isku day."
+                            "Saving-ka waa la beddelay. Dib u fur bogga oo mar kale isku day."
                         )
 
                 # -------------------------------------------------
-                # UPDATE PARENT DEBT
+                # UPDATE PARENT DEBT — compare-and-set
                 # -------------------------------------------------
                 old_paid = latest_debt.get("paid_amount")
                 old_remaining = latest_debt.get("remaining_amount")
@@ -13655,64 +13666,28 @@ def pay_debt(debt_id):
                     {"_id": parent_debt_id},
                     {"user_id": {"$in": user_ids}},
                 ]
-
-                if old_paid is None:
-                    conditions.append({
-                        "$or": [
-                            {"paid_amount": None},
-                            {"paid_amount": {"$exists": False}},
-                        ]
-                    })
-                else:
-                    conditions.append({
-                        "paid_amount": old_paid
-                    })
-
-                if old_remaining is None:
-                    conditions.append({
-                        "$or": [
-                            {"remaining_amount": None},
-                            {"remaining_amount": {"$exists": False}},
-                        ]
-                    })
-                else:
-                    conditions.append({
-                        "remaining_amount": old_remaining
-                    })
-
-                if old_status is None:
-                    conditions.append({
-                        "$or": [
-                            {"status": None},
-                            {"status": {"$exists": False}},
-                        ]
-                    })
-                else:
-                    conditions.append({
-                        "status": old_status
-                    })
-
+                conditions.append(
+                    {"paid_amount": old_paid} if old_paid is not None else
+                    {"$or": [{"paid_amount": None}, {"paid_amount": {"$exists": False}}]}
+                )
+                conditions.append(
+                    {"remaining_amount": old_remaining} if old_remaining is not None else
+                    {"$or": [{"remaining_amount": None}, {"remaining_amount": {"$exists": False}}]}
+                )
+                conditions.append(
+                    {"status": old_status} if old_status is not None else
+                    {"$or": [{"status": None}, {"status": {"$exists": False}}]}
+                )
                 conditions.append({
-                    "status": {
-                        "$nin": [
-                            "paid",
-                            "void",
-                            "deleted",
-                            "cancelled",
-                        ]
-                    }
+                    "status": {"$nin": ["paid", "void", "deleted", "cancelled"]}
                 })
 
                 debt_result = mongo.db.debts.update_one(
                     {"$and": conditions},
                     {
                         "$set": {
-                            "paid_amount": _debt_decimal128(
-                                paid_after
-                            ),
-                            "remaining_amount": _debt_decimal128(
-                                remaining_after
-                            ),
+                            "paid_amount": _debt_decimal128(paid_after),
+                            "remaining_amount": _debt_decimal128(remaining_after),
                             "status": new_status,
                             "last_payment_at": now,
                             "updated_at": now,
@@ -13720,65 +13695,43 @@ def pay_debt(debt_id):
                     },
                     session=session,
                 )
-
                 if debt_result.modified_count != 1:
-                    raise ValueError(
-                        "Daynta lama cusboonaysiin; dib u fur bogga "
-                        "oo isku day mar kale."
-                    )
-
-                # -------------------------------------------------
-                # INSERT PAYMENT HISTORY
-                # -------------------------------------------------
-                payment_doc = {
-                    "_id": payment_id,
-                    "user_id": user_id,
-                    "debt_id": parent_debt_id,
-                    "amount": _debt_decimal128(payment_amount),
-                    "currency": currency,
-                    "note": payment_note,
-                    "payment_date": now,
-                    "created_at": now,
-                    "updated_at": now,
-                    "voided": False,
-                    "debt_source": debt_source,
-                }
+                    raise ValueError("Daynta lama cusboonaysiin. Dib u fur bogga oo isku day mar kale.")
 
                 mongo.db.debt_payments.insert_one(
-                    payment_doc,
+                    {
+                        "_id": payment_id,
+                        "user_id": user_id,
+                        "debt_id": parent_debt_id,
+                        "amount": _debt_decimal128(payment_amount),
+                        "currency": currency,
+                        "note": payment_note,
+                        "payment_date": now,
+                        "created_at": now,
+                        "updated_at": now,
+                        "voided": False,
+                        "debt_source": debt_source,
+                        "account_id": account_object_id,
+                    },
                     session=session,
                 )
 
-                # -------------------------------------------------
-                # YEARLY RATES
-                # -------------------------------------------------
-                _sync_debt_yearly_rates(
-                    user_id,
-                    now=now,
-                    session=session,
-                )
+                _sync_debt_yearly_rates(user_id, now=now, session=session)
                 if debt_source == "savings":
                     _sync_active_yearly_rates_for_savings(
-                        user_id,
-                        now=now,
-                        session=session,
+                        user_id, now=now, session=session
                     )
 
-        if debt_source == "savings":
+        if debt_type == "payable":
             flash(
-                f"Waxaa Savings-ka dib loogu celiyey "
-                f"{payment_amount:.2f} {currency}. "
-                f"Balance-ka Savings-ka waa la kordhiyey, "
-                f"fields-kiisana iyo yearly_rates waa la "
-                f"cusboonaysiiyey. Hadhaaga daynta waa "
-                f"{remaining_after:.2f} {currency}.",
+                f"{payment_amount:.2f} {currency} waxaa laga jaray Account-ka aad dooratay. "
+                f"Hadhaaga daynta waa {remaining_after:.2f} {currency}.",
                 "success",
             )
         else:
             flash(
-                f"Lacag-bixinta {payment_amount:.2f} {currency} "
-                f"waa la diiwaangeliyey. Hadhaaga daynta waa "
-                f"{remaining_after:.2f} {currency}.",
+                f"Lacag-bixinta {payment_amount:.2f} {currency} waa la diiwaangeliyey. "
+                f"Hadhaaga daynta waa {remaining_after:.2f} {currency}.",
                 "success",
             )
 
@@ -13795,8 +13748,8 @@ def pay_debt(debt_id):
             payment_id,
         )
         flash(
-            "Lacag-bixinta lama dhammaystirin. Hubi logs-ka server-ka "
-            "iyo xogta daynta ka hor intaadan mar kale isku dayin.",
+            "Lacag-bixinta lama dhammaystirin. Hubi server logs-ka iyo xogta daynta "
+            "ka hor intaadan mar kale isku dayin.",
             "danger",
         )
         return redirect(details_url)
@@ -27169,6 +27122,1393 @@ def yearly_rate(rate_id=None):
 
 
 
+# ============================================================
+# FULL ACCOUNT + CATEGORY LIST API
+# ============================================================
+# This module previously contained account transfer operations,
+# but did not contain an endpoint that returned every account.
+#
+# Endpoints:
+#   GET /accounts/all
+#   GET /api/accounts/all
+#
+# Returns:
+#   - Every account belonging to the signed-in user.
+#   - Every category belonging to the signed-in user.
+#   - Every category item, including legacy malformed item arrays.
+#   - Full account/category document fields in JSON-safe form.
+#
+# Security:
+#   - Never returns another user's records.
+#   - Supports MongoDB ObjectId and string user_id values.
+#   - Does not silently apply pagination or a small result limit.
+#   - Does not modify/delete database records.
+# ============================================================
+
+@bp.route("/accounts/all", methods=["GET"])
+@bp.route("/api/accounts/all", methods=["GET"])
+@login_required
+def get_all_accounts_and_categories():
+    """
+    Return all accounts and category documents for the current user.
+
+    The supplied MongoDB examples use category-shaped documents
+    with fields such as name, type, items, status and user_id.
+    The category collection is assumed to be `categories`.
+
+    The `items` field in some legacy documents was saved as a list
+    of JSON fragments, for example:
+        [
+            '["Received By Cumar Rash"',
+            '"Received By Mother"',
+            '"Opening Balance"]'
+        ]
+
+    This endpoint joins and parses those fragments so that the
+    response contains a normal Python/JSON list of item names.
+    """
+
+    import json
+    from datetime import date, datetime
+    from bson import ObjectId
+    from flask import jsonify
+
+    # ------------------------------------------------------------
+    # JSON-SAFE CONVERSION
+    # ------------------------------------------------------------
+
+    def make_json_safe(value):
+        """Recursively convert MongoDB values to JSON-safe values."""
+
+        if isinstance(value, ObjectId):
+            return str(value)
+
+        if isinstance(value, datetime):
+            return value.isoformat()
+
+        if isinstance(value, date):
+            return value.isoformat()
+
+        if isinstance(value, dict):
+            return {
+                str(key): make_json_safe(item)
+                for key, item in value.items()
+                if key != "_internal"
+            }
+
+        if isinstance(value, (list, tuple)):
+            return [
+                make_json_safe(item)
+                for item in value
+            ]
+
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+
+        # Decimal128 and other BSON scalar values.
+        try:
+            return str(value)
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------
+    # REPAIR / NORMALIZE CATEGORY ITEMS FOR DISPLAY
+    # ------------------------------------------------------------
+
+    def normalize_category_items(raw_items):
+        """
+        Return a clean list of item names without changing MongoDB.
+
+        Supports:
+          1. A normal list of strings.
+          2. A JSON string containing a list.
+          3. Legacy list fragments that collectively form JSON.
+          4. A single plain string.
+          5. Empty or null values.
+        """
+
+        if raw_items is None:
+            return []
+
+        if isinstance(raw_items, str):
+            raw_items = [raw_items]
+
+        if not isinstance(raw_items, (list, tuple)):
+            raw_items = [raw_items]
+
+        cleaned_items = []
+
+        def add_value(value):
+            if value is None:
+                return
+
+            if isinstance(value, (list, tuple)):
+                for child in value:
+                    add_value(child)
+                return
+
+            if isinstance(value, dict):
+                # Some old forms may store objects instead of strings.
+                label = (
+                    value.get("name")
+                    or value.get("title")
+                    or value.get("item")
+                    or value.get("label")
+                )
+                if label is not None:
+                    add_value(label)
+                return
+
+            text_value = str(value).strip()
+
+            if not text_value:
+                return
+
+            # Remove only JSON wrapper characters left by old fragments.
+            text_value = text_value.strip().strip(",")
+
+            if len(text_value) >= 2:
+                if (
+                    text_value[0] == '"'
+                    and text_value[-1] == '"'
+                ):
+                    try:
+                        text_value = json.loads(text_value)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        text_value = text_value[1:-1]
+
+            text_value = str(text_value).strip()
+
+            if text_value and text_value not in cleaned_items:
+                cleaned_items.append(text_value)
+
+        # First, try to parse the whole array if it is stored as a
+        # single JSON string or as fragments of one JSON array.
+        if len(raw_items) == 1 and isinstance(raw_items[0], str):
+            candidate = raw_items[0].strip()
+
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        add_value(item)
+                    return cleaned_items
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+
+        if raw_items and all(isinstance(item, str) for item in raw_items):
+            joined = ",".join(
+                item.strip()
+                for item in raw_items
+                if item and item.strip()
+            )
+
+            # The examples in the request are fragments of one JSON list.
+            # Joining them restores the missing commas/brackets.
+            candidate = joined.strip()
+
+            if candidate.startswith("[") and not candidate.endswith("]"):
+                candidate += "]"
+
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        add_value(item)
+                    return cleaned_items
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+
+        # Fallback: treat each array entry as an individual item.
+        for item in raw_items:
+            add_value(item)
+
+        return cleaned_items
+
+    # ------------------------------------------------------------
+    # CURRENT USER OWNERSHIP FILTER
+    # ------------------------------------------------------------
+
+    try:
+        current_user_id = str(
+            current_user.get_id()
+            if hasattr(current_user, "get_id")
+            else current_user.id
+        ).strip()
+
+        if not current_user_id:
+            return jsonify({
+                "success": False,
+                "error": "Unable to identify the signed-in user.",
+                "accounts": [],
+                "categories": [],
+                "total_accounts": 0,
+                "total_categories": 0,
+            }), 401
+
+        owner_values = [
+            {"user_id": current_user_id}
+        ]
+
+        if ObjectId.is_valid(current_user_id):
+            owner_values.append({
+                "user_id": ObjectId(current_user_id)
+            })
+
+        ownership_query = {
+            "$or": owner_values
+        }
+
+    except Exception as user_error:
+        print(
+            "[AccountsList] Current user identification failed:",
+            repr(user_error)
+        )
+
+        return jsonify({
+            "success": False,
+            "error": "Unable to identify the signed-in user.",
+            "accounts": [],
+            "categories": [],
+            "total_accounts": 0,
+            "total_categories": 0,
+        }), 401
+
+    # ------------------------------------------------------------
+    # LOAD ALL ACCOUNTS
+    # ------------------------------------------------------------
+
+    try:
+        account_documents = list(
+            mongo.db.accounts.find(
+                ownership_query
+            ).sort(
+                [
+                    ("created_at", 1),
+                    ("name", 1),
+                    ("_id", 1),
+                ]
+            )
+        )
+
+        accounts = [
+            make_json_safe(document)
+            for document in account_documents
+        ]
+
+    except Exception as account_error:
+        import traceback
+        traceback.print_exc()
+
+        print(
+            "[AccountsList] Account collection read failed:",
+            repr(account_error)
+        )
+
+        return jsonify({
+            "success": False,
+            "error": "Unable to load account records.",
+            "accounts": [],
+            "categories": [],
+            "total_accounts": 0,
+            "total_categories": 0,
+        }), 500
+
+    # ------------------------------------------------------------
+    # LOAD ALL CATEGORY DOCUMENTS
+    # ------------------------------------------------------------
+    # The three documents supplied in the request have category
+    # fields and are expected to live in mongo.db.categories.
+    # No status filter is applied, so inactive records are also
+    # included in the response.
+    # ------------------------------------------------------------
+
+    try:
+        category_documents = list(
+            mongo.db.categories.find(
+                ownership_query
+            ).sort(
+                [
+                    ("created_at", 1),
+                    ("name", 1),
+                    ("_id", 1),
+                ]
+            )
+        )
+
+        categories = []
+
+        for document in category_documents:
+            category = make_json_safe(document)
+
+            # Keep the original document fields and replace only the
+            # response copy's `items` with a clean displayable list.
+            category["items"] = normalize_category_items(
+                document.get("items")
+            )
+
+            category["items_count"] = len(
+                category["items"]
+            )
+
+            categories.append(category)
+
+    except Exception as category_error:
+        import traceback
+        traceback.print_exc()
+
+        print(
+            "[AccountsList] Category collection read failed:",
+            repr(category_error)
+        )
+
+        return jsonify({
+            "success": False,
+            "error": (
+                "Accounts loaded, but category records could not "
+                "be loaded. Confirm that the collection is named "
+                "`categories`."
+            ),
+            "accounts": accounts,
+            "categories": [],
+            "total_accounts": len(accounts),
+            "total_categories": 0,
+        }), 500
+
+    # ------------------------------------------------------------
+    # RESPONSE SUMMARY
+    # ------------------------------------------------------------
+
+    total_category_items = sum(
+        category.get("items_count", 0)
+        for category in categories
+    )
+
+    response = {
+        "success": True,
+        "message": "All account and category records loaded.",
+        "user_id": current_user_id,
+        "accounts": accounts,
+        "categories": categories,
+        "total_accounts": len(accounts),
+        "total_categories": len(categories),
+        "total_category_items": total_category_items,
+        "pagination": {
+            "enabled": False,
+            "returned_all": True,
+        },
+    }
+
+    return jsonify(
+        make_json_safe(response)
+    ), 200
+
+
+# ============================================================
+# END FULL ACCOUNT + CATEGORY LIST API
+# ============================================================
+
+
+
+
+
+# ==============================
+# ACCOUNT LIST
+# ==============================
+
+
+
+
+
+# ============================================================
+# ACCOUNTS - FULL ACCOUNT REPORT
+# ============================================================
+
+@bp.route("/accounts")
+@login_required
+def account_list():
+
+    from bson import ObjectId
+    from datetime import datetime
+
+    # ========================================================
+    # SAFE NUMBER
+    # ========================================================
+
+    def to_float(value):
+
+        try:
+            return float(value or 0)
+
+        except (TypeError, ValueError):
+
+            return 0.0
+
+
+    # ========================================================
+    # SAFE OBJECT ID
+    # ========================================================
+
+    def safe_object_id(value):
+
+        try:
+
+            return ObjectId(str(value))
+
+        except Exception:
+
+            return None
+
+
+    # ========================================================
+    # SERIALIZE MONGO VALUES
+    # ========================================================
+
+    def serialize_value(value):
+
+        if isinstance(value, ObjectId):
+
+            return str(value)
+
+        if isinstance(value, datetime):
+
+            return value.strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+
+        if isinstance(value, dict):
+
+            return {
+                str(k): serialize_value(v)
+                for k, v in value.items()
+            }
+
+        if isinstance(value, list):
+
+            return [
+                serialize_value(v)
+                for v in value
+            ]
+
+        return value
+
+
+    # ========================================================
+    # USER ID
+    # ========================================================
+
+    current_user_id = safe_object_id(
+        current_user.id
+    )
+
+
+    # ========================================================
+    # USER QUERY
+    # ========================================================
+
+    query = {}
+
+    if current_user.role != UserRole.superadmin.value:
+
+        if current_user_id is None:
+
+            return render_template(
+                "backend/pages/components/accounts/all_accounts.html",
+                accounts=[],
+                savings=[],
+                account_reports=[],
+                all_accounts_report={
+                    "total_accounts": 0,
+                    "opening_balance": 0,
+                    "total_income": 0,
+                    "total_expense": 0,
+                    "transfer_in": 0,
+                    "transfer_out": 0,
+                    "net_movement": 0,
+                    "current_balance": 0,
+                    "transaction_count": 0,
+                    "income_categories": {},
+                    "expense_categories": {}
+                },
+                income_categories={},
+                expense_categories={}
+            )
+
+        query["user_id"] = current_user_id
+
+
+    # ========================================================
+    # GET ACCOUNTS
+    # ========================================================
+
+    accounts = list(
+        mongo.db.accounts.find(query)
+        .sort("created_at", -1)
+    )
+
+
+    # ========================================================
+    # GET TRANSACTIONS
+    # ========================================================
+
+    transactions = list(
+        mongo.db.transactions.find(query)
+        .sort("date", -1)
+    )
+
+
+    # ========================================================
+    # GET SAVINGS
+    # ========================================================
+
+    saving_query = {}
+
+    if current_user.role != UserRole.superadmin.value:
+
+        saving_query["user_id"] = current_user_id
+
+
+    savings = list(
+        mongo.db.savings.find(
+            saving_query
+        )
+    )
+
+
+    # ========================================================
+    # SAVING ID
+    # ========================================================
+
+    active_saving = (
+        savings[0]
+        if savings
+        else None
+    )
+
+
+    saving_id = ""
+
+    if active_saving:
+
+        saving_id = str(
+            active_saving.get("_id")
+        )
+
+
+    # ========================================================
+    # GRAND TOTALS
+    # ========================================================
+
+    grand_opening = 0.0
+    grand_income = 0.0
+    grand_expense = 0.0
+    grand_transfer_in = 0.0
+    grand_transfer_out = 0.0
+    grand_balance = 0.0
+    grand_transactions = 0
+
+    income_categories = {}
+    expense_categories = {}
+
+
+    # ========================================================
+    # ACCOUNT REPORTS
+    # ========================================================
+
+    account_reports = []
+
+
+    # ========================================================
+    # ACCOUNT LOOP
+    # ========================================================
+
+    for account in accounts:
+
+        account_id = str(
+            account.get("_id")
+        )
+
+
+        account_name = (
+            account.get("name")
+            or "Unnamed Account"
+        )
+
+
+        account_type = (
+            account.get("type")
+            or "Other"
+        )
+
+
+        currency = (
+            account.get("currency")
+            or "USD"
+        )
+
+
+        # ====================================================
+        # BALANCE
+        # ====================================================
+
+        current_balance = to_float(
+            account.get("balance")
+        )
+
+        if (
+            "balance" not in account
+            and "current_balance" in account
+        ):
+
+            current_balance = to_float(
+                account.get(
+                    "current_balance"
+                )
+            )
+
+
+        # ====================================================
+        # OPENING BALANCE
+        # ====================================================
+
+        opening_balance = to_float(
+            account.get(
+                "opening_balance"
+            )
+        )
+
+
+        if opening_balance == 0:
+
+            opening_balance = to_float(
+                account.get(
+                    "initial_balance"
+                )
+            )
+
+
+        # ====================================================
+        # ACCOUNT TRANSACTIONS
+        # ====================================================
+
+        account_transactions = []
+
+        total_income = 0.0
+        total_expense = 0.0
+        total_transfer_in = 0.0
+        total_transfer_out = 0.0
+
+        income_count = 0
+        expense_count = 0
+        transfer_count = 0
+
+        account_income_categories = {}
+        account_expense_categories = {}
+
+
+        # ====================================================
+        # TRANSACTION LOOP
+        # ====================================================
+
+        for trx in transactions:
+
+            trx_account_id = trx.get(
+                "account_id"
+            )
+
+
+            if trx_account_id is None:
+
+                continue
+
+
+            if str(
+                trx_account_id
+            ) != account_id:
+
+                continue
+
+
+            transaction_type = str(
+
+                trx.get(
+                    "transaction_type"
+                )
+
+                or
+
+                trx.get(
+                    "type"
+                )
+
+                or ""
+
+            ).lower().strip()
+
+
+            amount = to_float(
+                trx.get("amount")
+            )
+
+
+            category = str(
+                trx.get("category")
+                or "Other"
+            )
+
+
+            # =================================================
+            # INCOME
+            # =================================================
+
+            if transaction_type == "income":
+
+                total_income += amount
+
+                income_count += 1
+
+
+                account_income_categories[
+                    category
+                ] = (
+
+                    account_income_categories.get(
+                        category,
+                        0.0
+                    )
+
+                    + amount
+
+                )
+
+
+                income_categories[
+                    category
+                ] = (
+
+                    income_categories.get(
+                        category,
+                        0.0
+                    )
+
+                    + amount
+
+                )
+
+
+            # =================================================
+            # EXPENSE
+            # =================================================
+
+            elif transaction_type == "expense":
+
+                total_expense += amount
+
+                expense_count += 1
+
+
+                account_expense_categories[
+                    category
+                ] = (
+
+                    account_expense_categories.get(
+                        category,
+                        0.0
+                    )
+
+                    + amount
+
+                )
+
+
+                expense_categories[
+                    category
+                ] = (
+
+                    expense_categories.get(
+                        category,
+                        0.0
+                    )
+
+                    + amount
+
+                )
+
+
+            # =================================================
+            # TRANSFER IN
+            # =================================================
+
+            elif transaction_type in (
+
+                "transfer_in",
+                "transfer-in",
+                "transfer in",
+                "transferin"
+
+            ):
+
+                total_transfer_in += amount
+
+                transfer_count += 1
+
+
+            # =================================================
+            # TRANSFER OUT
+            # =================================================
+
+            elif transaction_type in (
+
+                "transfer_out",
+                "transfer-out",
+                "transfer out",
+                "transferout"
+
+            ):
+
+                total_transfer_out += amount
+
+                transfer_count += 1
+
+
+            # =================================================
+            # COPY TRANSACTION
+            # =================================================
+
+            transaction_copy = dict(
+                trx
+            )
+
+
+            # Serialize ALL Mongo values
+            transaction_copy = serialize_value(
+                transaction_copy
+            )
+
+
+            # Account information
+            transaction_copy[
+                "account_name"
+            ] = account_name
+
+
+            transaction_copy[
+                "account_type"
+            ] = account_type
+
+
+            account_transactions.append(
+                transaction_copy
+            )
+
+
+        # ====================================================
+        # NET MOVEMENT
+        # ====================================================
+
+        net_movement = (
+
+            total_income
+
+            + total_transfer_in
+
+            - total_expense
+
+            - total_transfer_out
+
+        )
+
+
+        # ====================================================
+        # TOTAL TRANSACTIONS
+        # ====================================================
+
+        transaction_count = len(
+            account_transactions
+        )
+
+
+        # ====================================================
+        # GRAND TOTALS
+        # ====================================================
+
+        grand_opening += opening_balance
+
+        grand_income += total_income
+
+        grand_expense += total_expense
+
+        grand_transfer_in += (
+            total_transfer_in
+        )
+
+        grand_transfer_out += (
+            total_transfer_out
+        )
+
+        grand_balance += current_balance
+
+        grand_transactions += (
+            transaction_count
+        )
+
+
+        # ====================================================
+        # REPORT
+        # ====================================================
+
+        report = {
+
+            "id":
+                account_id,
+
+            "name":
+                account_name,
+
+            "type":
+                account_type,
+
+            "currency":
+                currency,
+
+            "opening_balance":
+                opening_balance,
+
+            "balance":
+                current_balance,
+
+            # Compatibility
+            "current_balance":
+                current_balance,
+
+            "total_income":
+                total_income,
+
+            "total_expense":
+                total_expense,
+
+            "transfer_in":
+                total_transfer_in,
+
+            "transfer_out":
+                total_transfer_out,
+
+            "net_movement":
+                net_movement,
+
+            "transaction_count":
+                transaction_count,
+
+            "income_count":
+                income_count,
+
+            "expense_count":
+                expense_count,
+
+            "transfer_count":
+                transfer_count,
+
+            "income_categories":
+                account_income_categories,
+
+            "expense_categories":
+                account_expense_categories,
+
+            "transactions":
+                account_transactions
+        }
+
+
+        # ====================================================
+        # ADD REPORT
+        # ====================================================
+
+        account_reports.append(
+            report
+        )
+
+
+    # ========================================================
+    # GRAND NET MOVEMENT
+    # ========================================================
+
+    grand_net = (
+
+        grand_income
+
+        + grand_transfer_in
+
+        - grand_expense
+
+        - grand_transfer_out
+
+    )
+
+
+    # ========================================================
+    # ALL ACCOUNTS REPORT
+    # ========================================================
+
+    all_accounts_report = {
+
+        "total_accounts":
+            len(account_reports),
+
+        "opening_balance":
+            grand_opening,
+
+        "total_income":
+            grand_income,
+
+        "total_expense":
+            grand_expense,
+
+        "transfer_in":
+            grand_transfer_in,
+
+        "transfer_out":
+            grand_transfer_out,
+
+        "net_movement":
+            grand_net,
+
+        "current_balance":
+            grand_balance,
+
+        "transaction_count":
+            grand_transactions,
+
+        "income_categories":
+            income_categories,
+
+        "expense_categories":
+            expense_categories
+    }
+
+
+    # ========================================================
+    # PREPARE NORMAL ACCOUNTS
+    # ========================================================
+
+    prepared_accounts = []
+
+
+    for account in accounts:
+
+        account_copy = dict(
+            account
+        )
+
+
+        # ====================================================
+        # ACCOUNT ID
+        # ====================================================
+
+        account_copy["_id"] = str(
+            account_copy.get("_id")
+        )
+
+
+        # ====================================================
+        # USER ID
+        # ====================================================
+
+        if account_copy.get(
+            "user_id"
+        ) is not None:
+
+            account_copy["user_id"] = str(
+                account_copy["user_id"]
+            )
+
+
+        # ====================================================
+        # SAVING ID
+        # ====================================================
+
+        account_copy[
+            "saving_id"
+        ] = saving_id
+
+
+        # ====================================================
+        # FIND REPORT
+        # ====================================================
+
+        matching_report = next(
+
+            (
+                report
+
+                for report in account_reports
+
+                if report["id"]
+                == account_copy["_id"]
+
+            ),
+
+            None
+
+        )
+
+
+        # ====================================================
+        # ATTACH REPORT
+        # ====================================================
+
+        if matching_report:
+
+            account_copy[
+                "report"
+            ] = matching_report
+
+
+            # ------------------------------------------------
+            # Compatibility fields
+            # ------------------------------------------------
+
+            account_copy[
+                "current_balance"
+            ] = matching_report[
+                "balance"
+            ]
+
+
+            account_copy[
+                "balance"
+            ] = matching_report[
+                "balance"
+            ]
+
+
+            account_copy[
+                "opening_balance"
+            ] = matching_report[
+                "opening_balance"
+            ]
+
+
+            account_copy[
+                "total_income"
+            ] = matching_report[
+                "total_income"
+            ]
+
+
+            account_copy[
+                "total_expense"
+            ] = matching_report[
+                "total_expense"
+            ]
+
+
+            account_copy[
+                "net_movement"
+            ] = matching_report[
+                "net_movement"
+            ]
+
+
+            account_copy[
+                "transaction_count"
+            ] = matching_report[
+                "transaction_count"
+            ]
+
+
+            account_copy[
+                "income_count"
+            ] = matching_report[
+                "income_count"
+            ]
+
+
+            account_copy[
+                "expense_count"
+            ] = matching_report[
+                "expense_count"
+            ]
+
+
+            account_copy[
+                "income_categories"
+            ] = matching_report[
+                "income_categories"
+            ]
+
+
+            account_copy[
+                "expense_categories"
+            ] = matching_report[
+                "expense_categories"
+            ]
+
+
+            account_copy[
+                "report_transactions"
+            ] = matching_report[
+                "transactions"
+            ]
+
+
+        else:
+
+            # =================================================
+            # EMPTY REPORT
+            # =================================================
+
+            empty_report = {
+
+                "id":
+                    account_copy["_id"],
+
+                "name":
+                    account_copy.get(
+                        "name",
+                        "Unnamed Account"
+                    ),
+
+                "type":
+                    account_copy.get(
+                        "type",
+                        "Other"
+                    ),
+
+                "currency":
+                    account_copy.get(
+                        "currency",
+                        "USD"
+                    ),
+
+                "opening_balance":
+                    0.0,
+
+                "balance":
+                    0.0,
+
+                "current_balance":
+                    0.0,
+
+                "total_income":
+                    0.0,
+
+                "total_expense":
+                    0.0,
+
+                "transfer_in":
+                    0.0,
+
+                "transfer_out":
+                    0.0,
+
+                "net_movement":
+                    0.0,
+
+                "transaction_count":
+                    0,
+
+                "income_count":
+                    0,
+
+                "expense_count":
+                    0,
+
+                "transfer_count":
+                    0,
+
+                "income_categories":
+                    {},
+
+                "expense_categories":
+                    {},
+
+                "transactions":
+                    []
+            }
+
+
+            account_copy[
+                "report"
+            ] = empty_report
+
+
+            account_copy[
+                "current_balance"
+            ] = 0.0
+
+
+            account_copy[
+                "total_income"
+            ] = 0.0
+
+
+            account_copy[
+                "total_expense"
+            ] = 0.0
+
+
+            account_copy[
+                "net_movement"
+            ] = 0.0
+
+
+            account_copy[
+                "transaction_count"
+            ] = 0
+
+
+        prepared_accounts.append(
+            account_copy
+        )
+
+
+    # ========================================================
+    # SERIALIZE SAVINGS
+    # ========================================================
+
+    prepared_savings = []
+
+    for saving in savings:
+
+        saving_copy = serialize_value(
+            dict(saving)
+        )
+
+        prepared_savings.append(
+            saving_copy
+        )
+
+
+    # ========================================================
+    # RENDER
+    # ========================================================
+
+    return render_template(
+
+        "backend/pages/components/accounts/all_accounts.html",
+
+        accounts=prepared_accounts,
+
+        savings=prepared_savings,
+
+        account_reports=account_reports,
+
+        all_accounts_report=
+            all_accounts_report,
+
+        income_categories=
+            income_categories,
+
+        expense_categories=
+            expense_categories,
+
+        saving_id=
+            saving_id
+
+    )
+
+
+
 @bp.route("/saving-topup", methods=["POST"])
 @login_required
 def saving_topup():
@@ -29052,1390 +30392,6 @@ def saving_withdraw():
 
     }), 200
 
-
-
-# ============================================================
-# FULL ACCOUNT + CATEGORY LIST API
-# ============================================================
-# This module previously contained account transfer operations,
-# but did not contain an endpoint that returned every account.
-#
-# Endpoints:
-#   GET /accounts/all
-#   GET /api/accounts/all
-#
-# Returns:
-#   - Every account belonging to the signed-in user.
-#   - Every category belonging to the signed-in user.
-#   - Every category item, including legacy malformed item arrays.
-#   - Full account/category document fields in JSON-safe form.
-#
-# Security:
-#   - Never returns another user's records.
-#   - Supports MongoDB ObjectId and string user_id values.
-#   - Does not silently apply pagination or a small result limit.
-#   - Does not modify/delete database records.
-# ============================================================
-
-@bp.route("/accounts/all", methods=["GET"])
-@bp.route("/api/accounts/all", methods=["GET"])
-@login_required
-def get_all_accounts_and_categories():
-    """
-    Return all accounts and category documents for the current user.
-
-    The supplied MongoDB examples use category-shaped documents
-    with fields such as name, type, items, status and user_id.
-    The category collection is assumed to be `categories`.
-
-    The `items` field in some legacy documents was saved as a list
-    of JSON fragments, for example:
-        [
-            '["Received By Cumar Rash"',
-            '"Received By Mother"',
-            '"Opening Balance"]'
-        ]
-
-    This endpoint joins and parses those fragments so that the
-    response contains a normal Python/JSON list of item names.
-    """
-
-    import json
-    from datetime import date, datetime
-    from bson import ObjectId
-    from flask import jsonify
-
-    # ------------------------------------------------------------
-    # JSON-SAFE CONVERSION
-    # ------------------------------------------------------------
-
-    def make_json_safe(value):
-        """Recursively convert MongoDB values to JSON-safe values."""
-
-        if isinstance(value, ObjectId):
-            return str(value)
-
-        if isinstance(value, datetime):
-            return value.isoformat()
-
-        if isinstance(value, date):
-            return value.isoformat()
-
-        if isinstance(value, dict):
-            return {
-                str(key): make_json_safe(item)
-                for key, item in value.items()
-                if key != "_internal"
-            }
-
-        if isinstance(value, (list, tuple)):
-            return [
-                make_json_safe(item)
-                for item in value
-            ]
-
-        if isinstance(value, (str, int, float, bool)) or value is None:
-            return value
-
-        # Decimal128 and other BSON scalar values.
-        try:
-            return str(value)
-        except Exception:
-            return None
-
-    # ------------------------------------------------------------
-    # REPAIR / NORMALIZE CATEGORY ITEMS FOR DISPLAY
-    # ------------------------------------------------------------
-
-    def normalize_category_items(raw_items):
-        """
-        Return a clean list of item names without changing MongoDB.
-
-        Supports:
-          1. A normal list of strings.
-          2. A JSON string containing a list.
-          3. Legacy list fragments that collectively form JSON.
-          4. A single plain string.
-          5. Empty or null values.
-        """
-
-        if raw_items is None:
-            return []
-
-        if isinstance(raw_items, str):
-            raw_items = [raw_items]
-
-        if not isinstance(raw_items, (list, tuple)):
-            raw_items = [raw_items]
-
-        cleaned_items = []
-
-        def add_value(value):
-            if value is None:
-                return
-
-            if isinstance(value, (list, tuple)):
-                for child in value:
-                    add_value(child)
-                return
-
-            if isinstance(value, dict):
-                # Some old forms may store objects instead of strings.
-                label = (
-                    value.get("name")
-                    or value.get("title")
-                    or value.get("item")
-                    or value.get("label")
-                )
-                if label is not None:
-                    add_value(label)
-                return
-
-            text_value = str(value).strip()
-
-            if not text_value:
-                return
-
-            # Remove only JSON wrapper characters left by old fragments.
-            text_value = text_value.strip().strip(",")
-
-            if len(text_value) >= 2:
-                if (
-                    text_value[0] == '"'
-                    and text_value[-1] == '"'
-                ):
-                    try:
-                        text_value = json.loads(text_value)
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        text_value = text_value[1:-1]
-
-            text_value = str(text_value).strip()
-
-            if text_value and text_value not in cleaned_items:
-                cleaned_items.append(text_value)
-
-        # First, try to parse the whole array if it is stored as a
-        # single JSON string or as fragments of one JSON array.
-        if len(raw_items) == 1 and isinstance(raw_items[0], str):
-            candidate = raw_items[0].strip()
-
-            try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        add_value(item)
-                    return cleaned_items
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-
-        if raw_items and all(isinstance(item, str) for item in raw_items):
-            joined = ",".join(
-                item.strip()
-                for item in raw_items
-                if item and item.strip()
-            )
-
-            # The examples in the request are fragments of one JSON list.
-            # Joining them restores the missing commas/brackets.
-            candidate = joined.strip()
-
-            if candidate.startswith("[") and not candidate.endswith("]"):
-                candidate += "]"
-
-            try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        add_value(item)
-                    return cleaned_items
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-
-        # Fallback: treat each array entry as an individual item.
-        for item in raw_items:
-            add_value(item)
-
-        return cleaned_items
-
-    # ------------------------------------------------------------
-    # CURRENT USER OWNERSHIP FILTER
-    # ------------------------------------------------------------
-
-    try:
-        current_user_id = str(
-            current_user.get_id()
-            if hasattr(current_user, "get_id")
-            else current_user.id
-        ).strip()
-
-        if not current_user_id:
-            return jsonify({
-                "success": False,
-                "error": "Unable to identify the signed-in user.",
-                "accounts": [],
-                "categories": [],
-                "total_accounts": 0,
-                "total_categories": 0,
-            }), 401
-
-        owner_values = [
-            {"user_id": current_user_id}
-        ]
-
-        if ObjectId.is_valid(current_user_id):
-            owner_values.append({
-                "user_id": ObjectId(current_user_id)
-            })
-
-        ownership_query = {
-            "$or": owner_values
-        }
-
-    except Exception as user_error:
-        print(
-            "[AccountsList] Current user identification failed:",
-            repr(user_error)
-        )
-
-        return jsonify({
-            "success": False,
-            "error": "Unable to identify the signed-in user.",
-            "accounts": [],
-            "categories": [],
-            "total_accounts": 0,
-            "total_categories": 0,
-        }), 401
-
-    # ------------------------------------------------------------
-    # LOAD ALL ACCOUNTS
-    # ------------------------------------------------------------
-
-    try:
-        account_documents = list(
-            mongo.db.accounts.find(
-                ownership_query
-            ).sort(
-                [
-                    ("created_at", 1),
-                    ("name", 1),
-                    ("_id", 1),
-                ]
-            )
-        )
-
-        accounts = [
-            make_json_safe(document)
-            for document in account_documents
-        ]
-
-    except Exception as account_error:
-        import traceback
-        traceback.print_exc()
-
-        print(
-            "[AccountsList] Account collection read failed:",
-            repr(account_error)
-        )
-
-        return jsonify({
-            "success": False,
-            "error": "Unable to load account records.",
-            "accounts": [],
-            "categories": [],
-            "total_accounts": 0,
-            "total_categories": 0,
-        }), 500
-
-    # ------------------------------------------------------------
-    # LOAD ALL CATEGORY DOCUMENTS
-    # ------------------------------------------------------------
-    # The three documents supplied in the request have category
-    # fields and are expected to live in mongo.db.categories.
-    # No status filter is applied, so inactive records are also
-    # included in the response.
-    # ------------------------------------------------------------
-
-    try:
-        category_documents = list(
-            mongo.db.categories.find(
-                ownership_query
-            ).sort(
-                [
-                    ("created_at", 1),
-                    ("name", 1),
-                    ("_id", 1),
-                ]
-            )
-        )
-
-        categories = []
-
-        for document in category_documents:
-            category = make_json_safe(document)
-
-            # Keep the original document fields and replace only the
-            # response copy's `items` with a clean displayable list.
-            category["items"] = normalize_category_items(
-                document.get("items")
-            )
-
-            category["items_count"] = len(
-                category["items"]
-            )
-
-            categories.append(category)
-
-    except Exception as category_error:
-        import traceback
-        traceback.print_exc()
-
-        print(
-            "[AccountsList] Category collection read failed:",
-            repr(category_error)
-        )
-
-        return jsonify({
-            "success": False,
-            "error": (
-                "Accounts loaded, but category records could not "
-                "be loaded. Confirm that the collection is named "
-                "`categories`."
-            ),
-            "accounts": accounts,
-            "categories": [],
-            "total_accounts": len(accounts),
-            "total_categories": 0,
-        }), 500
-
-    # ------------------------------------------------------------
-    # RESPONSE SUMMARY
-    # ------------------------------------------------------------
-
-    total_category_items = sum(
-        category.get("items_count", 0)
-        for category in categories
-    )
-
-    response = {
-        "success": True,
-        "message": "All account and category records loaded.",
-        "user_id": current_user_id,
-        "accounts": accounts,
-        "categories": categories,
-        "total_accounts": len(accounts),
-        "total_categories": len(categories),
-        "total_category_items": total_category_items,
-        "pagination": {
-            "enabled": False,
-            "returned_all": True,
-        },
-    }
-
-    return jsonify(
-        make_json_safe(response)
-    ), 200
-
-
-# ============================================================
-# END FULL ACCOUNT + CATEGORY LIST API
-# ============================================================
-
-
-
-# ==============================
-# ACCOUNT LIST
-# ==============================
-
-
-
-
-
-# ============================================================
-# ACCOUNTS - FULL ACCOUNT REPORT
-# ============================================================
-
-@bp.route("/accounts")
-@login_required
-def account_list():
-
-    from bson import ObjectId
-    from datetime import datetime
-
-    # ========================================================
-    # SAFE NUMBER
-    # ========================================================
-
-    def to_float(value):
-
-        try:
-            return float(value or 0)
-
-        except (TypeError, ValueError):
-
-            return 0.0
-
-
-    # ========================================================
-    # SAFE OBJECT ID
-    # ========================================================
-
-    def safe_object_id(value):
-
-        try:
-
-            return ObjectId(str(value))
-
-        except Exception:
-
-            return None
-
-
-    # ========================================================
-    # SERIALIZE MONGO VALUES
-    # ========================================================
-
-    def serialize_value(value):
-
-        if isinstance(value, ObjectId):
-
-            return str(value)
-
-        if isinstance(value, datetime):
-
-            return value.strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-
-        if isinstance(value, dict):
-
-            return {
-                str(k): serialize_value(v)
-                for k, v in value.items()
-            }
-
-        if isinstance(value, list):
-
-            return [
-                serialize_value(v)
-                for v in value
-            ]
-
-        return value
-
-
-    # ========================================================
-    # USER ID
-    # ========================================================
-
-    current_user_id = safe_object_id(
-        current_user.id
-    )
-
-
-    # ========================================================
-    # USER QUERY
-    # ========================================================
-
-    query = {}
-
-    if current_user.role != UserRole.superadmin.value:
-
-        if current_user_id is None:
-
-            return render_template(
-                "backend/pages/components/accounts/all_accounts.html",
-                accounts=[],
-                savings=[],
-                account_reports=[],
-                all_accounts_report={
-                    "total_accounts": 0,
-                    "opening_balance": 0,
-                    "total_income": 0,
-                    "total_expense": 0,
-                    "transfer_in": 0,
-                    "transfer_out": 0,
-                    "net_movement": 0,
-                    "current_balance": 0,
-                    "transaction_count": 0,
-                    "income_categories": {},
-                    "expense_categories": {}
-                },
-                income_categories={},
-                expense_categories={}
-            )
-
-        query["user_id"] = current_user_id
-
-
-    # ========================================================
-    # GET ACCOUNTS
-    # ========================================================
-
-    accounts = list(
-        mongo.db.accounts.find(query)
-        .sort("created_at", -1)
-    )
-
-
-    # ========================================================
-    # GET TRANSACTIONS
-    # ========================================================
-
-    transactions = list(
-        mongo.db.transactions.find(query)
-        .sort("date", -1)
-    )
-
-
-    # ========================================================
-    # GET SAVINGS
-    # ========================================================
-
-    saving_query = {}
-
-    if current_user.role != UserRole.superadmin.value:
-
-        saving_query["user_id"] = current_user_id
-
-
-    savings = list(
-        mongo.db.savings.find(
-            saving_query
-        )
-    )
-
-
-    # ========================================================
-    # SAVING ID
-    # ========================================================
-
-    active_saving = (
-        savings[0]
-        if savings
-        else None
-    )
-
-
-    saving_id = ""
-
-    if active_saving:
-
-        saving_id = str(
-            active_saving.get("_id")
-        )
-
-
-    # ========================================================
-    # GRAND TOTALS
-    # ========================================================
-
-    grand_opening = 0.0
-    grand_income = 0.0
-    grand_expense = 0.0
-    grand_transfer_in = 0.0
-    grand_transfer_out = 0.0
-    grand_balance = 0.0
-    grand_transactions = 0
-
-    income_categories = {}
-    expense_categories = {}
-
-
-    # ========================================================
-    # ACCOUNT REPORTS
-    # ========================================================
-
-    account_reports = []
-
-
-    # ========================================================
-    # ACCOUNT LOOP
-    # ========================================================
-
-    for account in accounts:
-
-        account_id = str(
-            account.get("_id")
-        )
-
-
-        account_name = (
-            account.get("name")
-            or "Unnamed Account"
-        )
-
-
-        account_type = (
-            account.get("type")
-            or "Other"
-        )
-
-
-        currency = (
-            account.get("currency")
-            or "USD"
-        )
-
-
-        # ====================================================
-        # BALANCE
-        # ====================================================
-
-        current_balance = to_float(
-            account.get("balance")
-        )
-
-        if (
-            "balance" not in account
-            and "current_balance" in account
-        ):
-
-            current_balance = to_float(
-                account.get(
-                    "current_balance"
-                )
-            )
-
-
-        # ====================================================
-        # OPENING BALANCE
-        # ====================================================
-
-        opening_balance = to_float(
-            account.get(
-                "opening_balance"
-            )
-        )
-
-
-        if opening_balance == 0:
-
-            opening_balance = to_float(
-                account.get(
-                    "initial_balance"
-                )
-            )
-
-
-        # ====================================================
-        # ACCOUNT TRANSACTIONS
-        # ====================================================
-
-        account_transactions = []
-
-        total_income = 0.0
-        total_expense = 0.0
-        total_transfer_in = 0.0
-        total_transfer_out = 0.0
-
-        income_count = 0
-        expense_count = 0
-        transfer_count = 0
-
-        account_income_categories = {}
-        account_expense_categories = {}
-
-
-        # ====================================================
-        # TRANSACTION LOOP
-        # ====================================================
-
-        for trx in transactions:
-
-            trx_account_id = trx.get(
-                "account_id"
-            )
-
-
-            if trx_account_id is None:
-
-                continue
-
-
-            if str(
-                trx_account_id
-            ) != account_id:
-
-                continue
-
-
-            transaction_type = str(
-
-                trx.get(
-                    "transaction_type"
-                )
-
-                or
-
-                trx.get(
-                    "type"
-                )
-
-                or ""
-
-            ).lower().strip()
-
-
-            amount = to_float(
-                trx.get("amount")
-            )
-
-
-            category = str(
-                trx.get("category")
-                or "Other"
-            )
-
-
-            # =================================================
-            # INCOME
-            # =================================================
-
-            if transaction_type == "income":
-
-                total_income += amount
-
-                income_count += 1
-
-
-                account_income_categories[
-                    category
-                ] = (
-
-                    account_income_categories.get(
-                        category,
-                        0.0
-                    )
-
-                    + amount
-
-                )
-
-
-                income_categories[
-                    category
-                ] = (
-
-                    income_categories.get(
-                        category,
-                        0.0
-                    )
-
-                    + amount
-
-                )
-
-
-            # =================================================
-            # EXPENSE
-            # =================================================
-
-            elif transaction_type == "expense":
-
-                total_expense += amount
-
-                expense_count += 1
-
-
-                account_expense_categories[
-                    category
-                ] = (
-
-                    account_expense_categories.get(
-                        category,
-                        0.0
-                    )
-
-                    + amount
-
-                )
-
-
-                expense_categories[
-                    category
-                ] = (
-
-                    expense_categories.get(
-                        category,
-                        0.0
-                    )
-
-                    + amount
-
-                )
-
-
-            # =================================================
-            # TRANSFER IN
-            # =================================================
-
-            elif transaction_type in (
-
-                "transfer_in",
-                "transfer-in",
-                "transfer in",
-                "transferin"
-
-            ):
-
-                total_transfer_in += amount
-
-                transfer_count += 1
-
-
-            # =================================================
-            # TRANSFER OUT
-            # =================================================
-
-            elif transaction_type in (
-
-                "transfer_out",
-                "transfer-out",
-                "transfer out",
-                "transferout"
-
-            ):
-
-                total_transfer_out += amount
-
-                transfer_count += 1
-
-
-            # =================================================
-            # COPY TRANSACTION
-            # =================================================
-
-            transaction_copy = dict(
-                trx
-            )
-
-
-            # Serialize ALL Mongo values
-            transaction_copy = serialize_value(
-                transaction_copy
-            )
-
-
-            # Account information
-            transaction_copy[
-                "account_name"
-            ] = account_name
-
-
-            transaction_copy[
-                "account_type"
-            ] = account_type
-
-
-            account_transactions.append(
-                transaction_copy
-            )
-
-
-        # ====================================================
-        # NET MOVEMENT
-        # ====================================================
-
-        net_movement = (
-
-            total_income
-
-            + total_transfer_in
-
-            - total_expense
-
-            - total_transfer_out
-
-        )
-
-
-        # ====================================================
-        # TOTAL TRANSACTIONS
-        # ====================================================
-
-        transaction_count = len(
-            account_transactions
-        )
-
-
-        # ====================================================
-        # GRAND TOTALS
-        # ====================================================
-
-        grand_opening += opening_balance
-
-        grand_income += total_income
-
-        grand_expense += total_expense
-
-        grand_transfer_in += (
-            total_transfer_in
-        )
-
-        grand_transfer_out += (
-            total_transfer_out
-        )
-
-        grand_balance += current_balance
-
-        grand_transactions += (
-            transaction_count
-        )
-
-
-        # ====================================================
-        # REPORT
-        # ====================================================
-
-        report = {
-
-            "id":
-                account_id,
-
-            "name":
-                account_name,
-
-            "type":
-                account_type,
-
-            "currency":
-                currency,
-
-            "opening_balance":
-                opening_balance,
-
-            "balance":
-                current_balance,
-
-            # Compatibility
-            "current_balance":
-                current_balance,
-
-            "total_income":
-                total_income,
-
-            "total_expense":
-                total_expense,
-
-            "transfer_in":
-                total_transfer_in,
-
-            "transfer_out":
-                total_transfer_out,
-
-            "net_movement":
-                net_movement,
-
-            "transaction_count":
-                transaction_count,
-
-            "income_count":
-                income_count,
-
-            "expense_count":
-                expense_count,
-
-            "transfer_count":
-                transfer_count,
-
-            "income_categories":
-                account_income_categories,
-
-            "expense_categories":
-                account_expense_categories,
-
-            "transactions":
-                account_transactions
-        }
-
-
-        # ====================================================
-        # ADD REPORT
-        # ====================================================
-
-        account_reports.append(
-            report
-        )
-
-
-    # ========================================================
-    # GRAND NET MOVEMENT
-    # ========================================================
-
-    grand_net = (
-
-        grand_income
-
-        + grand_transfer_in
-
-        - grand_expense
-
-        - grand_transfer_out
-
-    )
-
-
-    # ========================================================
-    # ALL ACCOUNTS REPORT
-    # ========================================================
-
-    all_accounts_report = {
-
-        "total_accounts":
-            len(account_reports),
-
-        "opening_balance":
-            grand_opening,
-
-        "total_income":
-            grand_income,
-
-        "total_expense":
-            grand_expense,
-
-        "transfer_in":
-            grand_transfer_in,
-
-        "transfer_out":
-            grand_transfer_out,
-
-        "net_movement":
-            grand_net,
-
-        "current_balance":
-            grand_balance,
-
-        "transaction_count":
-            grand_transactions,
-
-        "income_categories":
-            income_categories,
-
-        "expense_categories":
-            expense_categories
-    }
-
-
-    # ========================================================
-    # PREPARE NORMAL ACCOUNTS
-    # ========================================================
-
-    prepared_accounts = []
-
-
-    for account in accounts:
-
-        account_copy = dict(
-            account
-        )
-
-
-        # ====================================================
-        # ACCOUNT ID
-        # ====================================================
-
-        account_copy["_id"] = str(
-            account_copy.get("_id")
-        )
-
-
-        # ====================================================
-        # USER ID
-        # ====================================================
-
-        if account_copy.get(
-            "user_id"
-        ) is not None:
-
-            account_copy["user_id"] = str(
-                account_copy["user_id"]
-            )
-
-
-        # ====================================================
-        # SAVING ID
-        # ====================================================
-
-        account_copy[
-            "saving_id"
-        ] = saving_id
-
-
-        # ====================================================
-        # FIND REPORT
-        # ====================================================
-
-        matching_report = next(
-
-            (
-                report
-
-                for report in account_reports
-
-                if report["id"]
-                == account_copy["_id"]
-
-            ),
-
-            None
-
-        )
-
-
-        # ====================================================
-        # ATTACH REPORT
-        # ====================================================
-
-        if matching_report:
-
-            account_copy[
-                "report"
-            ] = matching_report
-
-
-            # ------------------------------------------------
-            # Compatibility fields
-            # ------------------------------------------------
-
-            account_copy[
-                "current_balance"
-            ] = matching_report[
-                "balance"
-            ]
-
-
-            account_copy[
-                "balance"
-            ] = matching_report[
-                "balance"
-            ]
-
-
-            account_copy[
-                "opening_balance"
-            ] = matching_report[
-                "opening_balance"
-            ]
-
-
-            account_copy[
-                "total_income"
-            ] = matching_report[
-                "total_income"
-            ]
-
-
-            account_copy[
-                "total_expense"
-            ] = matching_report[
-                "total_expense"
-            ]
-
-
-            account_copy[
-                "net_movement"
-            ] = matching_report[
-                "net_movement"
-            ]
-
-
-            account_copy[
-                "transaction_count"
-            ] = matching_report[
-                "transaction_count"
-            ]
-
-
-            account_copy[
-                "income_count"
-            ] = matching_report[
-                "income_count"
-            ]
-
-
-            account_copy[
-                "expense_count"
-            ] = matching_report[
-                "expense_count"
-            ]
-
-
-            account_copy[
-                "income_categories"
-            ] = matching_report[
-                "income_categories"
-            ]
-
-
-            account_copy[
-                "expense_categories"
-            ] = matching_report[
-                "expense_categories"
-            ]
-
-
-            account_copy[
-                "report_transactions"
-            ] = matching_report[
-                "transactions"
-            ]
-
-
-        else:
-
-            # =================================================
-            # EMPTY REPORT
-            # =================================================
-
-            empty_report = {
-
-                "id":
-                    account_copy["_id"],
-
-                "name":
-                    account_copy.get(
-                        "name",
-                        "Unnamed Account"
-                    ),
-
-                "type":
-                    account_copy.get(
-                        "type",
-                        "Other"
-                    ),
-
-                "currency":
-                    account_copy.get(
-                        "currency",
-                        "USD"
-                    ),
-
-                "opening_balance":
-                    0.0,
-
-                "balance":
-                    0.0,
-
-                "current_balance":
-                    0.0,
-
-                "total_income":
-                    0.0,
-
-                "total_expense":
-                    0.0,
-
-                "transfer_in":
-                    0.0,
-
-                "transfer_out":
-                    0.0,
-
-                "net_movement":
-                    0.0,
-
-                "transaction_count":
-                    0,
-
-                "income_count":
-                    0,
-
-                "expense_count":
-                    0,
-
-                "transfer_count":
-                    0,
-
-                "income_categories":
-                    {},
-
-                "expense_categories":
-                    {},
-
-                "transactions":
-                    []
-            }
-
-
-            account_copy[
-                "report"
-            ] = empty_report
-
-
-            account_copy[
-                "current_balance"
-            ] = 0.0
-
-
-            account_copy[
-                "total_income"
-            ] = 0.0
-
-
-            account_copy[
-                "total_expense"
-            ] = 0.0
-
-
-            account_copy[
-                "net_movement"
-            ] = 0.0
-
-
-            account_copy[
-                "transaction_count"
-            ] = 0
-
-
-        prepared_accounts.append(
-            account_copy
-        )
-
-
-    # ========================================================
-    # SERIALIZE SAVINGS
-    # ========================================================
-
-    prepared_savings = []
-
-    for saving in savings:
-
-        saving_copy = serialize_value(
-            dict(saving)
-        )
-
-        prepared_savings.append(
-            saving_copy
-        )
-
-
-    # ========================================================
-    # RENDER
-    # ========================================================
-
-    return render_template(
-
-        "backend/pages/components/accounts/all_accounts.html",
-
-        accounts=prepared_accounts,
-
-        savings=prepared_savings,
-
-        account_reports=account_reports,
-
-        all_accounts_report=
-            all_accounts_report,
-
-        income_categories=
-            income_categories,
-
-        expense_categories=
-            expense_categories,
-
-        saving_id=
-            saving_id
-
-    )
 
 
 
