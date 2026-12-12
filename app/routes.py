@@ -40111,7 +40111,8 @@ def _apply_transaction_effect(account_id, saving_id, user_id, trx_type, amount):
       deposit: account decreases, savings increases
       withdrawal: account increases, savings decreases
 
-    No income/expense collection is touched.
+    The matching dashboard transaction is synchronized separately by the
+    add/edit/delete routes.
     """
     amount = _saving_float(amount)
     if trx_type == "deposit":
@@ -40182,8 +40183,8 @@ def _sync_dashboard_transaction(saving_trx_id, saving, form_data, user_id):
     description = form_data.get("description") or f"{action_label}: {saving_title}"
 
     linked_record = {
-        # Match Transaction.to_dict() in tables.py, which stores user_id as str.
-        "user_id": str(user_id),
+        # Match the existing transactions collection schema: user_id is ObjectId.
+        "user_id": ObjectId(str(user_id)),
         "account_id": form_data["account_id"],
         "transaction_type": trx_type,
         "category": "Savings",
@@ -40202,27 +40203,62 @@ def _sync_dashboard_transaction(saving_trx_id, saving, form_data, user_id):
         "updated_at": datetime.utcnow()
     }
 
+    user_object_id = ObjectId(str(user_id))
+    # Match both the old string form and the correct ObjectId form so editing
+    # an older linked record repairs it instead of creating a duplicate.
+    linked_filter = {
+        "saving_transaction_id": saving_trx_id,
+        "source": "savings_transfer",
+        "$or": [
+            {"user_id": user_object_id},
+            {"user_id": str(user_object_id)}
+        ]
+    }
     mongo.db.transactions.update_one(
-        {
-            "user_id": str(user_id),
-            "saving_transaction_id": saving_trx_id,
-            "source": "savings_transfer"
-        },
+        linked_filter,
         {
             "$set": linked_record,
             "$setOnInsert": {"created_at": datetime.utcnow()}
         },
         upsert=True
     )
+    # Clean up any accidental duplicate linked dashboard rows for this source.
+    keep = mongo.db.transactions.find_one(linked_filter)
+    if keep:
+        mongo.db.transactions.delete_many({
+            "saving_transaction_id": saving_trx_id,
+            "source": "savings_transfer",
+            "$or": [
+                {"user_id": user_object_id},
+                {"user_id": str(user_object_id)}
+            ],
+            "_id": {"$ne": keep["_id"]}
+        })
 
 
 def _delete_dashboard_transaction(saving_trx_id, user_id):
     """Delete only the main transaction linked to this savings transaction."""
+    user_object_id = ObjectId(str(user_id))
     mongo.db.transactions.delete_many({
-        "user_id": str(user_id),
         "saving_transaction_id": saving_trx_id,
-        "source": "savings_transfer"
+        "source": "savings_transfer",
+        "$or": [
+            {"user_id": user_object_id},
+            {"user_id": str(user_object_id)}
+        ]
     })
+
+
+def _repair_legacy_savings_dashboard_user_ids(user_id):
+    """Convert this user's older linked dashboard rows from string to ObjectId."""
+    user_object_id = ObjectId(str(user_id))
+    return mongo.db.transactions.update_many(
+        {
+            "source": "savings_transfer",
+            "user_id": str(user_object_id)
+        },
+        {"$set": {"user_id": user_object_id}}
+    )
 
 
 def _transaction_form_data():
@@ -40295,6 +40331,7 @@ def _validate_saving_transaction(saving, form_data, effective_saving_balance,
 @login_required
 def add_saving_transaction(id):
     user_id = ObjectId(current_user.id)
+    _repair_legacy_savings_dashboard_user_ids(user_id)
 
     try:
         saving_id = ObjectId(id)
@@ -40411,7 +40448,7 @@ def add_saving_transaction(id):
             return redirect(request.url)
         except Exception as exc:
             print("Saving Transaction Add Error:", exc)
-            flash("Unable to add savings transaction. No income entry was created.", "danger")
+            flash("Unable to add savings transaction or synchronize its dashboard entry.", "danger")
             return redirect(request.url)
 
     saving = mongo.db.savings.find_one({"_id": saving_id, "user_id": user_id})
@@ -40431,6 +40468,7 @@ def add_saving_transaction(id):
 @login_required
 def edit_saving_transaction(id):
     user_id = ObjectId(current_user.id)
+    _repair_legacy_savings_dashboard_user_ids(user_id)
 
     try:
         trx_id = ObjectId(id)
@@ -40601,6 +40639,7 @@ def edit_saving_transaction(id):
 @login_required
 def delete_saving_transaction(id):
     user_id = ObjectId(current_user.id)
+    _repair_legacy_savings_dashboard_user_ids(user_id)
 
     try:
         trx_id = ObjectId(id)
@@ -40617,8 +40656,7 @@ def delete_saving_transaction(id):
         return redirect(url_for("main.saving_transaction_list"))
 
     try:
-        # Reverse only the transfer movement. No income/expense records exist
-        # for this savings deposit, so none are created or deleted here.
+        # Reverse the account/savings transfer and remove its linked dashboard row.
         _reverse_transaction_effect(trx, user_id)
         _delete_dashboard_transaction(trx_id, user_id)
         mongo.db.saving_transactions.delete_one({
