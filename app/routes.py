@@ -1,4 +1,3 @@
-
 import base64
 import calendar
 from collections import defaultdict
@@ -39995,9 +39994,9 @@ def saving_transaction_list():
 # Add  SAVING TRANSACTION
 # ==========================================================
 # Savings transaction routes
-# IMPORTANT:
-# A savings deposit is a TRANSFER from an existing account to a savings goal.
-# It is NOT new income. These routes never insert/update income records.
+# Savings transfers are reflected in the main dashboard:
+# deposit -> expense (Savings); withdrawal -> income (Savings).
+# The linked dashboard record is updated/deleted with its source savings record.
 
 from datetime import datetime
 from bson import ObjectId
@@ -40168,6 +40167,64 @@ def _reverse_transaction_effect(trx, user_id):
     )
 
 
+def _sync_dashboard_transaction(saving_trx_id, saving, form_data, user_id):
+    """
+    Keep exactly one linked record in the main transactions collection.
+    Deposit -> expense; withdrawal -> income.
+    """
+    trx_type = (
+        "expense" if form_data["transaction_type"] == "deposit" else "income"
+    )
+    saving_title = saving.get("title") or saving.get("name") or "Savings"
+    action_label = (
+        "Savings deposit" if trx_type == "expense" else "Savings withdrawal"
+    )
+    description = form_data.get("description") or f"{action_label}: {saving_title}"
+
+    linked_record = {
+        # Match Transaction.to_dict() in tables.py, which stores user_id as str.
+        "user_id": str(user_id),
+        "account_id": form_data["account_id"],
+        "transaction_type": trx_type,
+        "category": "Savings",
+        "item": saving_title,
+        "amount": float(form_data["amount"]),
+        "description": description,
+        "note": form_data.get("note", ""),
+        "reference_no": form_data.get("reference_no"),
+        "date": form_data["date"],
+        "status": True,
+        "source": "savings_transfer",
+        "saving_transaction_id": saving_trx_id,
+        "transaction_kind": "savings_transfer",
+        "is_income": trx_type == "income",
+        "is_expense": trx_type == "expense",
+        "updated_at": datetime.utcnow()
+    }
+
+    mongo.db.transactions.update_one(
+        {
+            "user_id": str(user_id),
+            "saving_transaction_id": saving_trx_id,
+            "source": "savings_transfer"
+        },
+        {
+            "$set": linked_record,
+            "$setOnInsert": {"created_at": datetime.utcnow()}
+        },
+        upsert=True
+    )
+
+
+def _delete_dashboard_transaction(saving_trx_id, user_id):
+    """Delete only the main transaction linked to this savings transaction."""
+    mongo.db.transactions.delete_many({
+        "user_id": str(user_id),
+        "saving_transaction_id": saving_trx_id,
+        "source": "savings_transfer"
+    })
+
+
 def _transaction_form_data():
     """Read and validate common add/edit form fields."""
     account_id = request.form.get("account_id", "").strip()
@@ -40283,7 +40340,7 @@ def add_saving_transaction(id):
                 current_account_balance
             )
 
-            # This record is a transfer only. Do not create income or expense.
+            # Keep the detailed savings record and a linked dashboard record.
             now = datetime.utcnow()
             trx = SavingTransaction()
             data = trx.add(
@@ -40327,9 +40384,21 @@ def add_saving_transaction(id):
                 mongo.db.saving_transactions.delete_one({"_id": insert_result.inserted_id})
                 raise
 
+            try:
+                _sync_dashboard_transaction(
+                    insert_result.inserted_id, saving, form_data, user_id
+                )
+            except Exception:
+                # Roll back balances and the savings record if dashboard sync fails.
+                _reverse_transaction_effect(data, user_id)
+                mongo.db.saving_transactions.delete_one(
+                    {"_id": insert_result.inserted_id, "user_id": user_id}
+                )
+                raise
+
             _refresh_saving_metrics(saving_id, user_id)
             flash(
-                "Savings transfer added successfully. It was not counted as new income.",
+                "Savings transaction added and included in dashboard totals.",
                 "success"
             )
             return redirect(url_for(
@@ -40448,6 +40517,23 @@ def edit_saving_transaction(id):
                 )
                 raise
 
+            try:
+                _sync_dashboard_transaction(
+                    trx_id, saving, form_data, user_id
+                )
+            except Exception:
+                # Restore both balances if the dashboard entry cannot be synced.
+                _reverse_transaction_effect({
+                    "account_id": form_data["account_id"],
+                    "saving_id": saving_id,
+                    "transaction_type": form_data["transaction_type"],
+                    "amount": form_data["amount"]
+                }, user_id)
+                _apply_transaction_effect(
+                    old_account_id, saving_id, user_id, old_type, old_amount
+                )
+                raise
+
             mongo.db.saving_transactions.update_one(
                 {"_id": trx_id, "user_id": user_id},
                 {"$set": {
@@ -40459,8 +40545,6 @@ def edit_saving_transaction(id):
                     "reference_no": form_data["reference_no"],
                     "date": form_data["date"],
                     "transaction_kind": "transfer",
-                    "is_income": False,
-                    "is_expense": False,
                     "source": "savings_transfer",
                     "updated_at": datetime.utcnow()
                 }}
@@ -40468,7 +40552,7 @@ def edit_saving_transaction(id):
 
             _refresh_saving_metrics(saving_id, user_id)
             flash(
-                "Savings transaction updated. It remains a transfer, not new income.",
+                "Savings transaction and its dashboard entry were updated.",
                 "success"
             )
             return redirect(url_for(
@@ -40536,13 +40620,17 @@ def delete_saving_transaction(id):
         # Reverse only the transfer movement. No income/expense records exist
         # for this savings deposit, so none are created or deleted here.
         _reverse_transaction_effect(trx, user_id)
+        _delete_dashboard_transaction(trx_id, user_id)
         mongo.db.saving_transactions.delete_one({
             "_id": trx_id,
             "user_id": user_id
         })
         _refresh_saving_metrics(trx["saving_id"], user_id)
 
-        flash("Savings transaction deleted and account/savings balances corrected.", "success")
+        flash(
+            "Savings transaction and linked dashboard entry deleted; balances corrected.",
+            "success"
+        )
         return redirect(url_for(
             "main.saving_transaction_list",
             saving_id=str(trx["saving_id"])
