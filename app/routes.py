@@ -141265,7 +141265,6 @@ def maareye_ai_disable_stale_http_cache(response):
 
 
 
-
 @bp.route(
     "/ai-assistant",
     methods=["POST"]
@@ -144479,6 +144478,80 @@ def ai_assistant():
                         except Exception:
                             pass
 
+                # --------------------------------------------------------
+                # BUILD COMPLETE TIMELINE GROUPS (ALL HISTORICAL STAGES)
+                # --------------------------------------------------------
+                # A relationship may be represented by several continuation
+                # rows. Its total duration must start at the earliest stage,
+                # not at the start_date of the currently ongoing row.
+                from datetime import date as _timeline_date
+
+                def _timeline_parse_date(value):
+                    if value is None or value == "":
+                        return None
+                    try:
+                        if isinstance(value, datetime):
+                            return value.date()
+                        if hasattr(value, "year") and hasattr(value, "month") and hasattr(value, "day"):
+                            return _timeline_date(value.year, value.month, value.day)
+                        return _timeline_date.fromisoformat(str(value)[:10])
+                    except Exception:
+                        return None
+
+                _timeline_groups = {}
+                for _row in personal_timeline_context:
+                    _group_id = str(_row.get("timeline_group_id") or "").strip()
+                    _group_key = _group_id or ("record:" + str(_row.get("_id") or len(_timeline_groups)))
+                    _timeline_groups.setdefault(_group_key, []).append(_row)
+
+                personal_timeline_group_context = []
+                for _group_key, _rows in _timeline_groups.items():
+                    _rows.sort(key=lambda _r: (
+                        _r.get("group_order") if _r.get("group_order") is not None else 10**9,
+                        _r.get("main_number") if _r.get("main_number") is not None else 10**9,
+                        str(_r.get("start_date") or ""),
+                    ))
+                    _starts = [d for d in (_timeline_parse_date(r.get("start_date")) for r in _rows) if d]
+                    _ends = [d for d in (_timeline_parse_date(r.get("end_date")) for r in _rows) if d]
+                    _is_ongoing = any(
+                        r.get("is_ongoing") is True
+                        or str(r.get("status") or "").strip().lower() in {
+                            "active", "ongoing", "in_progress", "in-progress", "current"
+                        }
+                        for r in _rows
+                    )
+                    _group_start = min(_starts) if _starts else None
+                    _group_end = None if _is_ongoing else (max(_ends) if _ends else None)
+                    _duration_days = None
+                    _duration_text = ""
+                    _duration_end = today_eat if _is_ongoing else _group_end
+                    if _group_start and _duration_end and _duration_end >= _group_start:
+                        _duration_days = (_duration_end - _group_start).days
+                        _years = _duration_end.year - _group_start.year
+                        _months = _duration_end.month - _group_start.month
+                        _days = _duration_end.day - _group_start.day
+                        if _days < 0:
+                            _months -= 1
+                            _prev_month = _duration_end.month - 1 or 12
+                            _prev_year = _duration_end.year if _duration_end.month > 1 else _duration_end.year - 1
+                            import calendar as _timeline_calendar
+                            _days += _timeline_calendar.monthrange(_prev_year, _prev_month)[1]
+                        if _months < 0:
+                            _years -= 1
+                            _months += 12
+                        _duration_text = f"{_years} years, {_months} months, {_days} days ({_duration_days} days)"
+                    personal_timeline_group_context.append({
+                        "timeline_group_id": _group_key,
+                        "stage_count": len(_rows),
+                        "group_start_date": _group_start.isoformat() if _group_start else None,
+                        "group_end_date": _group_end.isoformat() if _group_end else None,
+                        "is_ongoing": _is_ongoing,
+                        "calculated_through_date": today_eat.isoformat() if _is_ongoing else None,
+                        "total_duration_days": _duration_days,
+                        "total_duration_text": _duration_text,
+                        "stages": _rows,
+                    })
+
                 personal_timeline_summary = {
                     "count": len(
                         personal_timeline_context
@@ -144495,6 +144568,10 @@ def ai_assistant():
                     "status_breakdown": status_breakdown,
 
                     "all_stage_records": stage_records,
+
+                    "group_count": len(personal_timeline_group_context),
+
+                    "timeline_groups": personal_timeline_group_context,
 
                     "source": (
                         "LIVE MongoDB personal_timeline"
@@ -144555,6 +144632,10 @@ def ai_assistant():
                     "ended_count": 0,
                     "cancelled_count": 0,
                     "upcoming_count": 0,
+                    "status_breakdown": {},
+                    "all_stage_records": [],
+                    "group_count": 0,
+                    "timeline_groups": [],
                     "source": "LIVE MongoDB personal_timeline",
                     "authenticated_user_only": True,
                     "refreshed_for_every_request": False,
@@ -144575,6 +144656,10 @@ def ai_assistant():
                 "ended_count": 0,
                 "cancelled_count": 0,
                 "upcoming_count": 0,
+                "status_breakdown": {},
+                "all_stage_records": [],
+                "group_count": 0,
+                "timeline_groups": [],
                 "source": "SUPPRESSED_FOR_GUEST",
                 "authenticated_user_only": True,
                 "refreshed_for_every_request": False
@@ -144596,6 +144681,12 @@ def ai_assistant():
 
         financial_context["personal_timeline_summary"] = (
             personal_timeline_summary
+        )
+
+        financial_context["personal_timeline_groups"] = (
+            personal_timeline_group_context
+            if is_logged_in and current_user_id
+            else []
         )
 
         # ============================================================
@@ -145441,6 +145532,19 @@ IMPORTANT LIVE-DATA CHECK:
   ended/completed, cancelled, and have an unspecified/other status where applicable.
 - Group continuation records by timeline_group_id and order them by
   group_order/main_number, while still showing every individual stage.
+- For a question such as "How long has my relationship with [person] lasted?",
+  first identify the matching timeline group by searching ALL stages and their
+  title/display_name/parent_title/description/notes/event_type_other fields.
+  Then use that group's EARLIEST recorded start_date across every stage.
+  If the group is currently ongoing, calculate elapsed time from that earliest
+  start_date through today's date; do NOT restart the clock at the start_date
+  of the latest ongoing continuation stage. If the group ended, calculate only
+  through its recorded final end_date. Use personal_timeline_summary.timeline_groups
+  and personal_timeline_groups as the precomputed group-level source, and list
+  the earlier stages that establish the total duration.
+- Never answer using the ongoing row alone when older rows share its
+  timeline_group_id. If the person name appears only in one stage, report all
+  stages in that same group, but do not merge unrelated groups.
 - A record is ongoing only when its recorded status/is_ongoing supports it;
   do not infer that every record in a relationship/group is ongoing.
 - Match the user's named person/event against title, display_name,
@@ -146192,6 +146296,12 @@ PERSONAL TIMELINE SUMMARY
 # ============================================================
 
 {ai_json(personal_timeline_summary)}
+
+# ============================================================
+PERSONAL TIMELINE GROUPS — FULL RELATIONSHIP HISTORY
+# ============================================================
+
+{ai_json(personal_timeline_group_context)}
 
 # ============================================================
 OWNER CONTACT
@@ -147610,6 +147720,7 @@ CAMERA PHOTO / WELLNESS GUIDANCE (IMPORTANT):
                 "AI Assistant-ka. Fadlan isku day mar kale."
 
         }), 500
+
 
 
 
