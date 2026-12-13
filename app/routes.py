@@ -141264,6 +141264,8 @@ def maareye_ai_disable_stale_http_cache(response):
     return response
 
 
+
+
 @bp.route(
     "/ai-assistant",
     methods=["POST"]
@@ -144146,10 +144148,16 @@ def ai_assistant():
                 # --------------------------------------------------------
                 # USER-SCOPED QUERY
                 # --------------------------------------------------------
+                # Match both supported user-id representations while
+                # keeping every branch strictly scoped to this account.
+                personal_timeline_string_ids = [
+                    str(uid) for uid in user_ids if uid is not None
+                ]
                 personal_timeline_query = {
-                    "user_id": {
-                        "$in": user_ids
-                    }
+                    "$or": [
+                        {"user_id": {"$in": user_ids}},
+                        {"user_id_str": {"$in": personal_timeline_string_ids}},
+                    ]
                 }
 
                 # --------------------------------------------------------
@@ -144158,7 +144166,17 @@ def ai_assistant():
                 personal_timeline_projection = {
                     "_id": 1,
                     "user_id": 1,
+                    "user_id_str": 1,
                     "title": 1,
+                    "display_name": 1,
+                    "parent_title": 1,
+                    "timeline_group_id": 1,
+                    "is_continuation": 1,
+                    "group_order": 1,
+                    "main_number": 1,
+                    "excel_no": 1,
+                    "import_excel_no": 1,
+                    "is_ongoing": 1,
                     "category": 1,
                     "event_type": 1,
                     "reaction": 1,
@@ -144215,13 +144233,58 @@ def ai_assistant():
                         "user_id": (
                             str(raw_user_id)
                             if raw_user_id is not None
-                            else None
+                            else str(timeline_item.get("user_id_str") or "")
                         ),
+
+                        "user_id_str": str(
+                            timeline_item.get("user_id_str") or ""
+                        ).strip(),
 
                         "title": str(
                             timeline_item.get("title")
                             or ""
                         ).strip(),
+
+                        "display_name": str(
+                            timeline_item.get("display_name")
+                            or ""
+                        ).strip(),
+
+                        "parent_title": str(
+                            timeline_item.get("parent_title")
+                            or ""
+                        ).strip(),
+
+                        "timeline_group_id": str(
+                            timeline_item.get("timeline_group_id")
+                            or ""
+                        ).strip(),
+
+                        "is_continuation": bool(
+                            timeline_item.get("is_continuation", False)
+                        ),
+
+                        "group_order": ai_safe_int(
+                            timeline_item.get("group_order")
+                        ),
+
+                        "main_number": ai_safe_int(
+                            timeline_item.get("main_number")
+                        ),
+
+                        "excel_no": str(
+                            timeline_item.get("excel_no") or ""
+                        ).strip(),
+
+                        "import_excel_no": str(
+                            timeline_item.get("import_excel_no") or ""
+                        ).strip(),
+
+                        "is_ongoing": (
+                            bool(timeline_item.get("is_ongoing"))
+                            if timeline_item.get("is_ongoing") is not None
+                            else None
+                        ),
 
                         "category": str(
                             timeline_item.get("category")
@@ -144300,10 +144363,11 @@ def ai_assistant():
                             or ""
                         ).strip(),
 
+                        # import_batch is a UUID/string identifier, not a date.
+                        # Passing it to ai_saving_datetime can raise and discard
+                        # the entire timeline load.
                         "import_batch": (
-                            ai_saving_datetime(
-                                timeline_item.get("import_batch")
-                            )
+                            str(timeline_item.get("import_batch"))
                             if timeline_item.get("import_batch") is not None
                             else None
                         ),
@@ -145325,6 +145389,19 @@ MongoDB collection:
 personal_timeline
 
 Only records belonging to the currently authenticated user may be used.
+
+IMPORTANT LIVE-DATA CHECK:
+- Always inspect the current request's personal_timeline_context and
+  personal_timeline_summary before answering.
+- If personal_timeline_summary.count is greater than zero, NEVER say that
+  the Personal Timeline has zero records or that no events are registered.
+- Match the user's named person/event against title, display_name,
+  parent_title, description, notes, event_type_other, and related fields.
+- A title such as "RO" is a recorded label; do not assume it means a person's
+  full name unless another recorded field establishes that identity.
+- If the record does not contain the person's name, state that the event is
+  recorded but the person's identity/name is not explicitly specified.
+- Keep Personal Timeline facts separate from Person Ledger financial facts.
 
 # ============================================================
 PERSONAL TIMELINE FIELDS
@@ -147485,7 +147562,6 @@ CAMERA PHOTO / WELLNESS GUIDANCE (IMPORTANT):
                 "AI Assistant-ka. Fadlan isku day mar kale."
 
         }), 500
-
 
 
 
