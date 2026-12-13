@@ -144400,6 +144400,8 @@ def ai_assistant():
                 ended_count = 0
                 cancelled_count = 0
                 upcoming_count = 0
+                status_breakdown = {}
+                stage_records = []
 
                 today_eat = ai_current_eat_date()
 
@@ -144409,6 +144411,34 @@ def ai_assistant():
                         item.get("status")
                         or ""
                     ).strip().lower()
+
+                    status_key = status or "not_specified"
+                    status_breakdown[status_key] = (
+                        status_breakdown.get(status_key, 0) + 1
+                    )
+
+                    # Preserve a compact, ordered index of EVERY timeline
+                    # row so the AI can report all stages, not just the
+                    # currently ongoing item.
+                    stage_records.append({
+                        "title": item.get("title", ""),
+                        "display_name": item.get("display_name", ""),
+                        "parent_title": item.get("parent_title", ""),
+                        "timeline_group_id": item.get("timeline_group_id", ""),
+                        "is_continuation": item.get("is_continuation", False),
+                        "group_order": item.get("group_order"),
+                        "main_number": item.get("main_number"),
+                        "status": item.get("status", ""),
+                        "is_ongoing": item.get("is_ongoing"),
+                        "start_date": item.get("start_date"),
+                        "end_date": item.get("end_date"),
+                        "duration_text": item.get("duration_text", ""),
+                        "description": item.get("description", ""),
+                        "notes": item.get("notes", ""),
+                        "event_type": item.get("event_type", ""),
+                        "event_type_other": item.get("event_type_other", ""),
+                        "reaction": item.get("reaction", ""),
+                    })
 
                     if status in {
                         "active",
@@ -144461,6 +144491,10 @@ def ai_assistant():
                     "cancelled_count": cancelled_count,
 
                     "upcoming_count": upcoming_count,
+
+                    "status_breakdown": status_breakdown,
+
+                    "all_stage_records": stage_records,
 
                     "source": (
                         "LIVE MongoDB personal_timeline"
@@ -145395,6 +145429,20 @@ IMPORTANT LIVE-DATA CHECK:
   personal_timeline_summary before answering.
 - If personal_timeline_summary.count is greater than zero, NEVER say that
   the Personal Timeline has zero records or that no events are registered.
+- MUST review and report ALL matching timeline records/stages, not only the
+  latest, first, active, or ongoing record. Never silently omit ended,
+  completed, cancelled, historical, or continuation records.
+- When the user asks for the complete history, list every matching record
+  in chronological order and show each record's title/label, start date,
+  end date (or explicitly say it is still open), status, duration, reaction,
+  and description/notes when present. Do not combine separate stages.
+- Include a complete status breakdown using personal_timeline_summary.status_breakdown
+  and state the total record count. Explicitly identify how many are ongoing,
+  ended/completed, cancelled, and have an unspecified/other status where applicable.
+- Group continuation records by timeline_group_id and order them by
+  group_order/main_number, while still showing every individual stage.
+- A record is ongoing only when its recorded status/is_ongoing supports it;
+  do not infer that every record in a relationship/group is ongoing.
 - Match the user's named person/event against title, display_name,
   parent_title, description, notes, event_type_other, and related fields.
 - A title such as "RO" is a recorded label; do not assume it means a person's
